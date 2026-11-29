@@ -19,7 +19,7 @@
   - Просмотр слоёв **Adobe Photoshop (`.psd`)**: список слоёв, переключение видимости отдельных слоёв и изолированный просмотр слоя.
   - Встроенный быстрый редактор прямо в окне просмотра и кнопка перехода в полную библиотеку (`Открыть в библиотеке`).
 
-![Окно быстрого просмотра Quick Viewer](https://github.com/C7AY/LuminaPhoto/blob/Branch/pic/LuminaPhoto_Hpr5uiP6kg.png)
+![Окно быстрого просмотра Quick Viewer](https://raw.githubusercontent.com/C7AY/LuminaPhoto/refs/heads/Main/pic/LuminaPhoto_uvoZFrDW4g.png)
 
 - **Полноценная медиатека (`MainWindow`)**:
   - **Асинхронное сканирование папок** (`QtConcurrent`) с чтением размеров из заголовков файлов (без полного декодирования пикселей при индексации) и пакетной записью в **SQLite** (режим `WAL`).
@@ -28,7 +28,7 @@
   - **Поиск и фильтрация** по имени файла, подписям и модели камеры в реальном времени.
   - **Контроль целостности**: проверка отсутствующих на диске файлов и очистка устаревших записей из базы.
 
-![Главное окно библиотеки Lumina Photo](https://github.com/C7AY/LuminaPhoto/blob/Branch/pic/LuminaPhoto_8N0gGYBVno.png)
+![Главное окно библиотеки Lumina Photo](https://raw.githubusercontent.com/C7AY/LuminaPhoto/refs/heads/Main/pic/LuminaPhoto_6FO4LrA8JC.png)
 
 ### 2. Неразрушающий слоевой фоторедактор
 
@@ -45,7 +45,7 @@
   - **Свободные текстовые слои (`TextOverlay`)**: добавление текстовых слоёв, перетаскивание мышью прямо по холсту, настройка размера, цвета и прозрачности.
 - **Сравнение «До / После»** по нажатию и удержанию кнопки или клавиши.
 
-![Неразрушающий редактор, слои эффектов и инспектор метаданных](https://github.com/C7AY/LuminaPhoto/blob/Branch/pic/LuminaPhoto_ebTWBzb2Gr.png)
+![Неразрушающий редактор, слои эффектов и инспектор метаданных](https://raw.githubusercontent.com/C7AY/LuminaPhoto/refs/heads/Main/pic/LuminaPhoto_cY7v0Y57Xp.png)
 
 ### 3. Поддержка форматов и собственный парсер PSD
 - **Поддерживаемые расширения**: `.jpg`, `.jpeg`, `.jfif`, `.png`, `.webp`, `.gif`, `.svg`, `.svgz`, `.ico`, `.cur`, `.bmp`, `.tif`, `.tiff`, `.psd`, `.avif`, `.heic`, `.heif`, `.tga`, `.exr`.
