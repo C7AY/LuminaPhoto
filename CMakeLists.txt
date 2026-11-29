@@ -24,6 +24,8 @@ set(SOURCES
     src/core/ImageLoader.cpp
     src/core/LibraryDatabase.h
     src/core/LibraryDatabase.cpp
+    src/core/FaceRecognizer.h
+    src/core/FaceRecognizer.cpp
     src/core/WindowsFileAssociation.h
     src/core/WindowsFileAssociation.cpp
     src/ui/SmoothUi.h
@@ -65,10 +67,10 @@ endif()
 
 if(WIN32)
     target_compile_definitions(LuminaPhoto PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+    if(MSVC)
+        target_compile_options(LuminaPhoto PRIVATE /Zc:__cplusplus /utf-8)
+    endif()
     target_link_libraries(LuminaPhoto PRIVATE advapi32 shell32 ole32 windowscodecs)
-
-    set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
-    include(InstallRequiredSystemLibraries)
 
     set(QT_PLUGINS_DIR "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/$<IF:$<CONFIG:Debug>,debug/,>Qt6/plugins")
     set(VCPKG_BIN_DIR "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/$<IF:$<CONFIG:Debug>,debug/,>bin")
@@ -80,7 +82,6 @@ if(WIN32)
         COMMAND ${CMAKE_COMMAND} -E copy_directory "${QT_PLUGINS_DIR}/imageformats" "$<TARGET_FILE_DIR:LuminaPhoto>/imageformats"
         COMMAND powershell -NoProfile -Command "if (Test-Path '${QT_PLUGINS_DIR}/iconengines') { Copy-Item -Path '${QT_PLUGINS_DIR}/iconengines' -Destination '$<TARGET_FILE_DIR:LuminaPhoto>/iconengines' -Recurse -Force }"
         COMMAND powershell -NoProfile -Command "Copy-Item -Path '${VCPKG_BIN_DIR}/*.dll' -Destination '$<TARGET_FILE_DIR:LuminaPhoto>' -Force -ErrorAction SilentlyContinue"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS} "$<TARGET_FILE_DIR:LuminaPhoto>"
-        COMMENT "Copying Qt plugins, vcpkg DLLs, and MSVC runtime..."
+        COMMENT "Copying Qt plugins and all vcpkg runtime DLLs..."
     )
 endif()

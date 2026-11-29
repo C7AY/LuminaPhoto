@@ -104,6 +104,8 @@ private:
     void exportSelectedPsdLayer();
     void showExportFormatMenu();
     void exportViewerImage(const QString& forcedExt = QString());
+    void showCanvasContextMenu(const QPoint& pos);
+    void copyCurrentPhoto();
     void retranslateUi();
 
     LibraryDatabase* db_;
@@ -128,6 +130,8 @@ private:
     QWidget* psdDrawer_ = nullptr;
     QLabel* psdHeader_ = nullptr;
     QLabel* metaLabel_ = nullptr;
+    QPushButton* revealBtn_ = nullptr;
+    QPushButton* copyPhotoBtn_ = nullptr;
     QLabel* zoomPctLabel_ = nullptr;
     QListWidget* filmstrip_ = nullptr;
     QListWidget* psdLayerList_ = nullptr;

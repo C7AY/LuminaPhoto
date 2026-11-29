@@ -4,7 +4,9 @@
 #include "SmoothUi.h"
 
 #include <QColor>
+#include <QColorDialog>
 #include <QDialog>
+#include <QFont>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QIcon>
@@ -16,7 +18,9 @@
 #include <QPixmap>
 #include <QPolygonF>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QString>
+#include <QStringList>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
@@ -47,6 +51,52 @@ inline const QList<AlbumIconSpec>& albumIconPack() {
     return kPack;
 }
 
+inline const QStringList& albumPresetColors() {
+    static const QStringList kColors = {
+        QStringLiteral("#C084FC"), // Brand Violet
+        QStringLiteral("#FACC15"), // Star Gold
+        QStringLiteral("#FB7185"), // Rose
+        QStringLiteral("#38BDF8"), // Sky Blue
+        QStringLiteral("#34D399"), // Emerald
+        QStringLiteral("#F97316"), // Orange
+        QStringLiteral("#60A5FA"), // Cobalt
+        QStringLiteral("#F472B6"), // Pink
+    };
+    return kColors;
+}
+
+inline const QStringList& albumPresetEmojis() {
+    static const QStringList kEmojis = {
+        QStringLiteral("📸"), QStringLiteral("❤️"), QStringLiteral("⭐"), QStringLiteral("🔥"),
+        QStringLiteral("🌍"), QStringLiteral("🏠"), QStringLiteral("🎮"), QStringLiteral("🎨"),
+        QStringLiteral("🐱"), QStringLiteral("🌸"), QStringLiteral("🎬"), QStringLiteral("✨"),
+    };
+    return kEmojis;
+}
+
+inline bool isEmojiAlbumIcon(const QString& key) {
+    return key.startsWith(QStringLiteral("emoji:")) && key.size() > 6;
+}
+
+inline QString extractAlbumEmoji(const QString& key) {
+    return isEmojiAlbumIcon(key) ? key.mid(6) : QString();
+}
+
+inline void resolveAlbumIconColors(const QString& colorHex, QColor& outFill, QColor& outStroke) {
+    QColor custom(colorHex.trimmed());
+    if (!custom.isValid()) {
+        outFill = QColor(0xC0, 0x84, 0xFC);
+        outStroke = QColor(0x7E, 0x22, 0xCE);
+        return;
+    }
+    outFill = custom;
+    if (custom.lightness() > 110) {
+        outStroke = custom.darker(155);
+    } else {
+        outStroke = custom.lighter(155);
+    }
+}
+
 inline void drawAlbumPresetIcon(QPainter& p,
                                  const QRectF& box,
                                  const QString& key,
@@ -56,6 +106,17 @@ inline void drawAlbumPresetIcon(QPainter& p,
     if (key.isEmpty()) return;
     p.save();
     p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::TextAntialiasing, true);
+
+    if (isEmojiAlbumIcon(key)) {
+        const QString emoji = extractAlbumEmoji(key);
+        QFont ef(QStringLiteral("Segoe UI Emoji"));
+        ef.setPixelSize(std::max(10, static_cast<int>(std::round(std::min(box.width(), box.height()) * 0.86))));
+        p.setFont(ef);
+        p.drawText(box, Qt::AlignCenter, emoji);
+        p.restore();
+        return;
+    }
 
     const double x = box.x();
     const double y = box.y();
@@ -191,7 +252,7 @@ inline void drawAlbumPresetIcon(QPainter& p,
             p.drawPath(innerCut);
         } else {
             p.setPen(QPen(strokeCol, std::max(0.9, penW * 0.8), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            p.setBrush(QColor(0xFA, 0xF5, 0xFF));
+            p.setBrush(fillCol.lighter(165));
             p.drawPath(innerCut);
         }
     }
@@ -199,13 +260,18 @@ inline void drawAlbumPresetIcon(QPainter& p,
     p.restore();
 }
 
-inline QIcon makeAlbumPresetIcon(const QString& key, int size = 20, bool darkHalo = false) {
+inline QIcon makeAlbumPresetIcon(const QString& key,
+                                 int size = 20,
+                                 bool darkHalo = false,
+                                 const QString& colorHex = QString()) {
     QPixmap pm(size * 2, size * 2);
     pm.setDevicePixelRatio(2.0);
     pm.fill(Qt::transparent);
     QPainter p(&pm);
-    drawAlbumPresetIcon(p, QRectF(1.5, 1.5, size - 3.0, size - 3.0), key,
-                        QColor(0x7E, 0x22, 0xCE), QColor(0xC0, 0x84, 0xFC), darkHalo);
+    QColor fillCol, strokeCol;
+    resolveAlbumIconColors(colorHex, fillCol, strokeCol);
+    drawAlbumPresetIcon(p, QRectF(1.0, 1.0, size - 2.0, size - 2.0), key,
+                        strokeCol, fillCol, darkHalo);
     return QIcon(pm);
 }
 
@@ -214,15 +280,19 @@ public:
     AlbumPropertiesDialog(bool createMode,
                           const QString& initialName,
                           const QString& initialIconKey,
+                          const QString& initialIconColor = QString(),
                           QWidget* parent = nullptr)
-        : QDialog(parent), createMode_(createMode), selectedKey_(initialIconKey) {
+        : QDialog(parent),
+          createMode_(createMode),
+          selectedKey_(initialIconKey),
+          selectedColor_(initialIconColor.isEmpty() ? QStringLiteral("#C084FC") : initialIconColor) {
         setWindowIcon(QIcon(QStringLiteral(":/icons/lumina.png")));
         setModal(true);
-        setMinimumWidth(400);
+        setMinimumWidth(450);
 
         auto* root = new QVBoxLayout(this);
         root->setContentsMargins(20, 18, 20, 18);
-        root->setSpacing(12);
+        root->setSpacing(10);
 
         titleLbl_ = new QLabel(this);
         root->addWidget(titleLbl_);
@@ -233,6 +303,7 @@ public:
             root->addWidget(nameEdit_);
         }
 
+        // Vector icons grid
         iconHintLbl_ = new QLabel(this);
         root->addWidget(iconHintLbl_);
 
@@ -248,20 +319,104 @@ public:
             auto* btn = new QPushButton(gridWrap);
             btn->setObjectName(QStringLiteral("albumIconTile"));
             btn->setCheckable(true);
-            btn->setFixedSize(56, 48);
-            btn->setIcon(makeAlbumPresetIcon(spec.key, 24));
+            btn->setFixedSize(56, 44);
+            btn->setIcon(makeAlbumPresetIcon(spec.key, 24, false, selectedColor_));
             btn->setIconSize(QSize(24, 24));
             btn->setToolTip(trUi(spec.labelRu, spec.labelEn));
             btn->setProperty("iconKey", spec.key);
             btn->setChecked(selectedKey_ == spec.key);
-            grid->addWidget(btn, i / 4, i % 4);
+            grid->addWidget(btn, i / 6, i % 6);
             iconButtons_.append(btn);
 
             connect(btn, &QPushButton::clicked, this, [this, spec]() {
+                if (emojiEdit_) {
+                    const QSignalBlocker sb(emojiEdit_);
+                    emojiEdit_->clear();
+                }
                 selectKey(spec.key);
             });
         }
         root->addWidget(gridWrap);
+
+        // Color picker row (preset swatches + custom any color button)
+        colorHintLbl_ = new QLabel(this);
+        root->addWidget(colorHintLbl_);
+
+        auto* colorRow = new QHBoxLayout();
+        colorRow->setSpacing(6);
+        for (const QString& hex : albumPresetColors()) {
+            auto* swBtn = new QPushButton(this);
+            swBtn->setObjectName(QStringLiteral("colorDotBtn"));
+            swBtn->setCheckable(true);
+            swBtn->setFixedSize(28, 28);
+            swBtn->setProperty("skipSmoothPaint", true);
+            swBtn->setProperty("hexColor", hex);
+            swBtn->setChecked(selectedColor_.compare(hex, Qt::CaseInsensitive) == 0);
+            colorRow->addWidget(swBtn);
+            colorButtons_.append(swBtn);
+
+            connect(swBtn, &QPushButton::clicked, this, [this, hex]() {
+                selectColor(hex);
+            });
+        }
+        customColorBtn_ = new QPushButton(this);
+        customColorBtn_->setFixedHeight(28);
+        colorRow->addWidget(customColorBtn_);
+        colorRow->addStretch();
+        root->addLayout(colorRow);
+
+        // Custom Emoji row
+        emojiHintLbl_ = new QLabel(this);
+        root->addWidget(emojiHintLbl_);
+
+        auto* emojiWrap = new QWidget(this);
+        emojiWrap->setObjectName(QStringLiteral("iconGridWrap"));
+        auto* emojiLay = new QVBoxLayout(emojiWrap);
+        emojiLay->setContentsMargins(10, 8, 10, 10);
+        emojiLay->setSpacing(8);
+
+        auto* emojiPresetsRow = new QHBoxLayout();
+        emojiPresetsRow->setSpacing(4);
+        for (const QString& em : albumPresetEmojis()) {
+            auto* eb = new QPushButton(em, emojiWrap);
+            eb->setObjectName(QStringLiteral("emojiTileBtn"));
+            eb->setCheckable(true);
+            eb->setFixedSize(30, 30);
+            const QString key = QStringLiteral("emoji:") + em;
+            eb->setProperty("iconKey", key);
+            eb->setChecked(selectedKey_ == key);
+            QFont ef(QStringLiteral("Segoe UI Emoji"), 13);
+            eb->setFont(ef);
+            emojiPresetsRow->addWidget(eb);
+            emojiButtons_.append(eb);
+
+            connect(eb, &QPushButton::clicked, this, [this, em, key]() {
+                if (emojiEdit_) {
+                    const QSignalBlocker sb(emojiEdit_);
+                    emojiEdit_->setText(em);
+                }
+                selectKey(key);
+            });
+        }
+        emojiLay->addLayout(emojiPresetsRow);
+
+        auto* customEmojiRow = new QHBoxLayout();
+        customEmojiRow->setSpacing(8);
+        emojiEdit_ = new QLineEdit(emojiWrap);
+        emojiEdit_->setFixedHeight(32);
+        emojiEdit_->setMaxLength(12);
+        if (isEmojiAlbumIcon(selectedKey_)) {
+            emojiEdit_->setText(extractAlbumEmoji(selectedKey_));
+        }
+        connect(emojiEdit_, &QLineEdit::textChanged, this, [this](const QString& txt) {
+            const QString trimmed = txt.trimmed();
+            if (!trimmed.isEmpty()) {
+                selectKey(QStringLiteral("emoji:") + trimmed);
+            }
+        });
+        customEmojiRow->addWidget(emojiEdit_, 1);
+        emojiLay->addLayout(customEmojiRow);
+        root->addWidget(emojiWrap);
 
         auto* btnRow = new QHBoxLayout();
         btnRow->setSpacing(8);
@@ -281,7 +436,21 @@ public:
 
         btnFilter_ = installSmoothButtons(this, AppSettings::instance().effectiveDarkTheme());
 
+        connect(customColorBtn_, &QPushButton::clicked, this, [this]() {
+            const QColor cur(selectedColor_);
+            const QColor picked = QColorDialog::getColor(
+                cur.isValid() ? cur : QColor(0xC0, 0x84, 0xFC),
+                this,
+                trUi(QStringLiteral("Выберите цвет иконки"), QStringLiteral("Choose Icon Color")));
+            if (picked.isValid()) {
+                selectColor(picked.name(QColor::HexRgb));
+            }
+        });
         connect(clearIconBtn_, &QPushButton::clicked, this, [this]() {
+            if (emojiEdit_) {
+                const QSignalBlocker sb(emojiEdit_);
+                emojiEdit_->clear();
+            }
             selectKey(QString());
             if (!createMode_) accept();
         });
@@ -300,16 +469,50 @@ public:
 
         retranslate();
         applyStyle();
+        refreshColorSwatches();
     }
 
     QString albumName() const { return nameEdit_ ? nameEdit_->text().trimmed() : QString(); }
     QString selectedIconKey() const { return selectedKey_; }
+    QString selectedIconColor() const { return selectedColor_; }
 
 private:
     void selectKey(const QString& key) {
         selectedKey_ = key;
         for (QPushButton* b : iconButtons_) {
             b->setChecked(b->property("iconKey").toString() == selectedKey_);
+        }
+        for (QPushButton* b : emojiButtons_) {
+            b->setChecked(b->property("iconKey").toString() == selectedKey_);
+        }
+    }
+
+    void selectColor(const QString& hex) {
+        selectedColor_ = hex;
+        for (QPushButton* b : iconButtons_) {
+            const QString k = b->property("iconKey").toString();
+            b->setIcon(makeAlbumPresetIcon(k, 24, false, selectedColor_));
+        }
+        refreshColorSwatches();
+    }
+
+    void refreshColorSwatches() {
+        const bool dark = AppSettings::instance().effectiveDarkTheme();
+        for (QPushButton* b : colorButtons_) {
+            const QString hex = b->property("hexColor").toString();
+            const bool active = (selectedColor_.compare(hex, Qt::CaseInsensitive) == 0);
+            b->setChecked(active);
+            const QString ring = active
+                                     ? (dark ? QStringLiteral("2.5px solid #FFFFFF") : QStringLiteral("2.5px solid #0F172A"))
+                                     : QStringLiteral("1px solid rgba(255,255,255,40)");
+            b->setStyleSheet(QStringLiteral(
+                "QPushButton { background-color: %1; border: %2; border-radius: 14px; padding: 0px; }"
+                "QPushButton:hover { border: 2px solid #A855F7; }")
+                                 .arg(hex, ring));
+        }
+        if (customColorBtn_) {
+            customColorBtn_->setProperty("swatchColor", selectedColor_);
+            customColorBtn_->update();
         }
     }
 
@@ -321,18 +524,26 @@ private:
                 nameEdit_->setPlaceholderText(trUi(QStringLiteral("Например: Отпуск, Скриншоты, Семья..."),
                                                    QStringLiteral("e.g. Vacation, Screenshots, Family...")));
             }
-            iconHintLbl_->setText(trUi(QStringLiteral("Иконка на миниатюру (необязательно):"),
-                                       QStringLiteral("Thumbnail icon (optional):")));
+            iconHintLbl_->setText(trUi(QStringLiteral("Иконка вместо миниатюры (в стиле «Избранное»):"),
+                                       QStringLiteral("Icon instead of thumbnail (Favorite star style):")));
             okBtn_->setText(trUi(QStringLiteral("Создать"), QStringLiteral("Create")));
         } else {
-            setWindowTitle(trUi(QStringLiteral("Иконка альбома"), QStringLiteral("Album Icon")));
-            titleLbl_->setText(trUi(QStringLiteral("Выберите иконку для миниатюры альбома"),
-                                    QStringLiteral("Choose an icon for the album thumbnail")));
-            iconHintLbl_->setText(trUi(QStringLiteral("Отображается на миниатюре альбома в левой панели:"),
-                                       QStringLiteral("Shown on the album thumbnail in the left sidebar:")));
+            setWindowTitle(trUi(QStringLiteral("Внешний вид альбома"), QStringLiteral("Album Appearance")));
+            titleLbl_->setText(trUi(QStringLiteral("Выберите иконку, цвет или эмодзи для альбома"),
+                                    QStringLiteral("Choose an icon, color, or emoji for the album")));
+            iconHintLbl_->setText(trUi(QStringLiteral("Иконка заменяет миниатюру в левой панели:"),
+                                       QStringLiteral("Replaces thumbnail in the left sidebar:")));
             okBtn_->setText(trUi(QStringLiteral("Применить"), QStringLiteral("Apply")));
         }
-        clearIconBtn_->setText(trUi(QStringLiteral("Без иконки"), QStringLiteral("No Icon")));
+        colorHintLbl_->setText(trUi(QStringLiteral("Цвет иконки (любой):"), QStringLiteral("Icon color (any):")));
+        customColorBtn_->setText(trUi(QStringLiteral("Выбрать цвет..."), QStringLiteral("Pick Color...")));
+        emojiHintLbl_->setText(trUi(QStringLiteral("Или используйте свой эмодзи (Win + .):"),
+                                    QStringLiteral("Or use your own emoji (Win + .):")));
+        if (emojiEdit_) {
+            emojiEdit_->setPlaceholderText(trUi(QStringLiteral("Вставьте или выберите эмодзи (напр. 📷, 🌴, 🐶)..."),
+                                              QStringLiteral("Type or paste any emoji (e.g. 📷, 🌴, 🐶)...")));
+        }
+        clearIconBtn_->setText(trUi(QStringLiteral("Обычная миниатюра"), QStringLiteral("Use Photo Thumb")));
         cancelBtn_->setText(trUi(QStringLiteral("Отмена"), QStringLiteral("Cancel")));
     }
 
@@ -347,9 +558,9 @@ private:
                 "QLabel { color: #E2E8F0; font-size: 12px; font-weight: 600; background: transparent; }"
                 "QLineEdit { background-color: #14161D; border: 1px solid #383D4E; border-radius: 8px; padding: 0 12px; color: #F8FAFC; font-size: 13px; }"
                 "QLineEdit:focus { border: 1.5px solid #A855F7; }"
-                "QPushButton#albumIconTile { background-color: #252936; border: 1px solid #353B4E; border-radius: 10px; }"
-                "QPushButton#albumIconTile:hover { background-color: #2E2640; border-color: #A855F7; }"
-                "QPushButton#albumIconTile:checked { background-color: #3B1D63; border: 2px solid #A855F7; }"
+                "QPushButton#albumIconTile, QPushButton#emojiTileBtn { background-color: #252936; border: 1px solid #353B4E; border-radius: 9px; padding: 0px; }"
+                "QPushButton#albumIconTile:hover, QPushButton#emojiTileBtn:hover { background-color: #2E2640; border-color: #A855F7; }"
+                "QPushButton#albumIconTile:checked, QPushButton#emojiTileBtn:checked { background-color: #3B1D63; border: 2px solid #A855F7; }"
             ));
         } else {
             setStyleSheet(QStringLiteral(
@@ -358,23 +569,30 @@ private:
                 "QLabel { color: #1E293B; font-size: 12px; font-weight: 600; background: transparent; }"
                 "QLineEdit { background-color: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 8px; padding: 0 12px; color: #0F172A; font-size: 13px; }"
                 "QLineEdit:focus { border: 1.5px solid #A855F7; }"
-                "QPushButton#albumIconTile { background-color: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 10px; }"
-                "QPushButton#albumIconTile:hover { background-color: #FAF5FF; border-color: #A855F7; }"
-                "QPushButton#albumIconTile:checked { background-color: #F3E8FF; border: 2px solid #A855F7; }"
+                "QPushButton#albumIconTile, QPushButton#emojiTileBtn { background-color: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 9px; padding: 0px; }"
+                "QPushButton#albumIconTile:hover, QPushButton#emojiTileBtn:hover { background-color: #FAF5FF; border-color: #A855F7; }"
+                "QPushButton#albumIconTile:checked, QPushButton#emojiTileBtn:checked { background-color: #F3E8FF; border: 2px solid #A855F7; }"
             ));
         }
     }
 
     bool createMode_ = false;
     QString selectedKey_;
+    QString selectedColor_;
     SmoothButtonFilter* btnFilter_ = nullptr;
     QLabel* titleLbl_ = nullptr;
     QLabel* iconHintLbl_ = nullptr;
+    QLabel* colorHintLbl_ = nullptr;
+    QLabel* emojiHintLbl_ = nullptr;
     QLineEdit* nameEdit_ = nullptr;
+    QLineEdit* emojiEdit_ = nullptr;
+    QPushButton* customColorBtn_ = nullptr;
     QPushButton* clearIconBtn_ = nullptr;
     QPushButton* okBtn_ = nullptr;
     QPushButton* cancelBtn_ = nullptr;
     QList<QPushButton*> iconButtons_;
+    QList<QPushButton*> colorButtons_;
+    QList<QPushButton*> emojiButtons_;
 };
 
 } // namespace lumina

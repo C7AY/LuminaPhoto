@@ -8,6 +8,7 @@
 #include <QFileInfo>
 #include <QIcon>
 #include <QMessageBox>
+#include <QPixmapCache>
 #include <memory>
 
 int main(int argc, char* argv[]) {
@@ -15,6 +16,7 @@ int main(int argc, char* argv[]) {
     app.setApplicationName(QStringLiteral("LuminaPhoto"));
     app.setOrganizationName(QStringLiteral("Lumina"));
     app.setWindowIcon(QIcon(QStringLiteral(":/icons/lumina.png")));
+    QPixmapCache::setCacheLimit(24 * 1024);
 
     auto& settings = lumina::AppSettings::instance();
     lumina::AppSettings::applyApplicationPalette(app, settings.effectiveDarkTheme());

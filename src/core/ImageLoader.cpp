@@ -1855,11 +1855,42 @@ LoadedImageResult ImageLoader::loadImage(const QString& filePath, int maxDimensi
         result.metadata = readMetadata(filePath);
     }
 
+    auto finalizeLoadedImage = [maxDimension](QImage img) -> QImage {
+        if (img.isNull()) return img;
+        if (maxDimension > 0 && (img.width() > maxDimension || img.height() > maxDimension)) {
+            img = img.scaled(maxDimension, maxDimension, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        }
+        if (maxDimension > 0) {
+            return img.hasAlphaChannel()
+                       ? img.convertToFormat(QImage::Format_RGBA8888)
+                       : img.convertToFormat(QImage::Format_RGB888);
+        }
+        return img.convertToFormat(QImage::Format_RGBA8888);
+    };
+
+    // For scaled thumbnails/scans (maxDimension > 0), try Qt's subsampled QImageReader first
+    // before OIIO to avoid allocating full-resolution uncompressed buffers for BMP/TIFF/GIF/etc.
+    if (maxDimension > 0) {
+        QImageReader fastReader(filePath);
+        fastReader.setDecideFormatFromContent(true);
+        fastReader.setAutoTransform(true);
+        const QSize origSz = fastReader.size();
+        if (origSz.isValid() && (origSz.width() > maxDimension || origSz.height() > maxDimension)) {
+            fastReader.setScaledSize(origSz.scaled(maxDimension, maxDimension, Qt::KeepAspectRatio));
+        }
+        QImage qtImg = fastReader.read();
+        if (!qtImg.isNull()) {
+            result.image = finalizeLoadedImage(std::move(qtImg));
+            result.success = true;
+            return result;
+        }
+    }
+
 #ifdef LUMINA_HAS_OIIO
-    if (maxDimension == 0 || (fi.suffix().toLower() != QStringLiteral("jpg") &&
-                              fi.suffix().toLower() != QStringLiteral("jpeg") &&
-                              fi.suffix().toLower() != QStringLiteral("png") &&
-                              fi.suffix().toLower() != QStringLiteral("webp"))) {
+    if (maxDimension == 0 || (ext != QStringLiteral("jpg") &&
+                              ext != QStringLiteral("jpeg") &&
+                              ext != QStringLiteral("png") &&
+                              ext != QStringLiteral("webp"))) {
         std::unique_ptr<OIIO::ImageInput> inp = OIIO::ImageInput::open(filePath.toStdString());
         if (inp) {
             const OIIO::ImageSpec& spec = inp->spec();
@@ -1880,35 +1911,34 @@ LoadedImageResult ImageLoader::loadImage(const QString& filePath, int maxDimensi
             if (w > 0 && h > 0 && ch > 0) {
                 std::vector<uint8_t> raw(static_cast<size_t>(w) * h * ch);
                 if (inp->read_image(0, 0, 0, ch, OIIO::TypeDesc::UINT8, raw.data())) {
-                    QImage img(w, h, QImage::Format_RGBA8888);
+                    QImage img(w, h, (ch == 1 || ch == 3) ? QImage::Format_RGB888 : QImage::Format_RGBA8888);
                     for (int y = 0; y < h; ++y) {
                         uint8_t* dst = img.scanLine(y);
                         const uint8_t* src = raw.data() + static_cast<size_t>(y) * w * ch;
-                        for (int x = 0; x < w; ++x) {
-                            const uint8_t* px = src + static_cast<size_t>(x) * ch;
-                            if (ch == 1) {
-                                dst[0] = dst[1] = dst[2] = px[0];
-                                dst[3] = 255;
-                            } else if (ch == 3) {
-                                dst[0] = px[0];
-                                dst[1] = px[1];
-                                dst[2] = px[2];
-                                dst[3] = 255;
-                            } else {
+                        if (ch == 1) {
+                            for (int x = 0; x < w; ++x) {
+                                const uint8_t g = src[x];
+                                dst[0] = dst[1] = dst[2] = g;
+                                dst += 3;
+                            }
+                        } else if (ch == 3) {
+                            std::memcpy(dst, src, static_cast<size_t>(w) * 3);
+                        } else {
+                            for (int x = 0; x < w; ++x) {
+                                const uint8_t* px = src + static_cast<size_t>(x) * ch;
                                 dst[0] = px[0];
                                 dst[1] = px[1];
                                 dst[2] = px[2];
                                 dst[3] = px[3];
+                                dst += 4;
                             }
-                            dst += 4;
                         }
                     }
                     inp->close();
+                    raw.clear();
+                    raw.shrink_to_fit();
 
-                    if (maxDimension > 0 && (img.width() > maxDimension || img.height() > maxDimension)) {
-                        img = img.scaled(maxDimension, maxDimension, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-                    }
-                    result.image = std::move(img);
+                    result.image = finalizeLoadedImage(std::move(img));
                     result.success = true;
                     return result;
                 }
@@ -1933,10 +1963,7 @@ LoadedImageResult ImageLoader::loadImage(const QString& filePath, int maxDimensi
 
     QImage qtImg = reader.read();
     if (!qtImg.isNull()) {
-        if (maxDimension > 0 && (qtImg.width() > maxDimension || qtImg.height() > maxDimension)) {
-            qtImg = qtImg.scaled(maxDimension, maxDimension, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        }
-        result.image = qtImg.convertToFormat(QImage::Format_RGBA8888);
+        result.image = finalizeLoadedImage(std::move(qtImg));
         result.success = true;
         return result;
     }
@@ -1944,10 +1971,7 @@ LoadedImageResult ImageLoader::loadImage(const QString& filePath, int maxDimensi
 #ifdef _WIN32
     QImage wicImg = loadViaWindowsWic(filePath);
     if (!wicImg.isNull()) {
-        if (maxDimension > 0 && (wicImg.width() > maxDimension || wicImg.height() > maxDimension)) {
-            wicImg = wicImg.scaled(maxDimension, maxDimension, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        }
-        result.image = std::move(wicImg);
+        result.image = finalizeLoadedImage(std::move(wicImg));
         result.success = true;
         return result;
     }
@@ -2169,11 +2193,31 @@ void applySingleEffectLayer(QImage& img, const EffectLayer& layer) {
         }
         case EffectPreset::Pixelate: {
             const int block = std::max(2, qRound(2.0 + blend * std::max(w, h) * 0.032));
-            const int pw = std::max(1, w / block);
-            const int ph = std::max(1, h / block);
-            img = img.scaled(pw, ph, Qt::IgnoreAspectRatio, Qt::FastTransformation)
-                      .scaled(w, h, Qt::IgnoreAspectRatio, Qt::FastTransformation)
-                      .convertToFormat(QImage::Format_RGBA8888);
+            if (!layer.regionEnabled) {
+                const int pw = std::max(1, w / block);
+                const int ph = std::max(1, h / block);
+                img = img.scaled(pw, ph, Qt::IgnoreAspectRatio, Qt::FastTransformation)
+                          .scaled(w, h, Qt::IgnoreAspectRatio, Qt::FastTransformation)
+                          .convertToFormat(QImage::Format_RGBA8888);
+                return;
+            }
+            const double rl = std::clamp(layer.regionL, 0.0, 0.98);
+            const double rt = std::clamp(layer.regionT, 0.0, 0.98);
+            const double rr = std::clamp(layer.regionR, rl + 0.01, 1.0);
+            const double rb = std::clamp(layer.regionB, rt + 0.01, 1.0);
+            const int rx = std::clamp(qRound(rl * w), 0, std::max(0, w - 1));
+            const int ry = std::clamp(qRound(rt * h), 0, std::max(0, h - 1));
+            const int rw = std::clamp(qRound((rr - rl) * w), 1, w - rx);
+            const int rh = std::clamp(qRound((rb - rt) * h), 1, h - ry);
+            const QRect regRect(rx, ry, rw, rh);
+            QImage sub = img.copy(regRect);
+            const int pw = std::max(1, rw / block);
+            const int ph = std::max(1, rh / block);
+            sub = sub.scaled(pw, ph, Qt::IgnoreAspectRatio, Qt::FastTransformation)
+                     .scaled(rw, rh, Qt::IgnoreAspectRatio, Qt::FastTransformation)
+                     .convertToFormat(QImage::Format_RGBA8888);
+            QPainter painter(&img);
+            painter.drawImage(regRect.topLeft(), sub);
             return;
         }
         case EffectPreset::FocalZoom: {

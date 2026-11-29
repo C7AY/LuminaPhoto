@@ -1,11 +1,20 @@
 #pragma once
 
 #include <QAbstractButton>
+#include <QAbstractItemView>
+#include <QApplication>
+#include <QClipboard>
 #include <QColor>
+#include <QComboBox>
+#include <QDesktopServices>
+#include <QDir>
 #include <QEvent>
+#include <QFileInfo>
 #include <QFontMetrics>
 #include <QIcon>
+#include <QImage>
 #include <QListWidget>
+#include <QMimeData>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
@@ -17,9 +26,12 @@
 #include <QStyle>
 #include <QStyledItemDelegate>
 #include <QStyleOptionViewItem>
+#include <QUrl>
 #include <QVariant>
 #include <QWidget>
 #include <algorithm>
+#include <functional>
+#include <utility>
 
 namespace lumina {
 
@@ -68,6 +80,99 @@ protected:
         if (event->type() != QEvent::Paint) {
             return QObject::eventFilter(watched, event);
         }
+        if (auto* cb = qobject_cast<QComboBox*>(watched)) {
+            if (cb->property("skipSmoothPaint").toBool()) {
+                return QObject::eventFilter(watched, event);
+            }
+            const bool enabled = cb->isEnabled();
+            const bool hovered = enabled && cb->underMouse();
+            const bool popupOpen = enabled && cb->view() && cb->view()->isVisible();
+
+            QColor bg;
+            QColor border;
+            QColor textCol;
+            QColor arrowBg;
+            QColor arrowCol;
+            const double radius = darkTheme_ ? 9.0 : 8.0;
+
+            if (darkTheme_) {
+                bg = !enabled ? QColor(255, 255, 255, 10)
+                              : (popupOpen ? QColor(0x28, 0x20, 0x3D)
+                                           : (hovered ? QColor(0x28, 0x2C, 0x3C) : QColor(0x23, 0x26, 0x34)));
+                border = !enabled ? QColor(255, 255, 255, 24)
+                                  : ((popupOpen || hovered) ? QColor(0xA8, 0x55, 0xF7) : QColor(0x38, 0x3E, 0x52));
+                textCol = enabled ? QColor(0xF8, 0xFA, 0xFC) : QColor(148, 163, 184, 150);
+                arrowBg = !enabled ? Qt::transparent
+                                   : ((popupOpen || hovered) ? QColor(168, 85, 247, 55) : QColor(168, 85, 247, 26));
+                arrowCol = !enabled ? QColor(100, 116, 139)
+                                    : ((popupOpen || hovered) ? QColor(0xE9, 0xD5, 0xFF) : QColor(0xC0, 0x84, 0xFC));
+            } else {
+                bg = !enabled ? QColor(0xF8, 0xFA, 0xFC)
+                              : (popupOpen ? QColor(0xF3, 0xE8, 0xFF)
+                                           : (hovered ? QColor(0xFA, 0xF5, 0xFF) : QColor(0xFF, 0xFF, 0xFF)));
+                border = !enabled ? QColor(0xE2, 0xE8, 0xF0)
+                                  : ((popupOpen || hovered) ? QColor(0xA8, 0x55, 0xF7) : QColor(0xCB, 0xD5, 0xE1));
+                textCol = enabled ? QColor(0x0F, 0x17, 0x2A) : QColor(0x94, 0xA3, 0xB8);
+                arrowBg = !enabled ? Qt::transparent
+                                   : ((popupOpen || hovered) ? QColor(0xED, 0xE9, 0xFE) : QColor(0xF5, 0xF3, 0xFF));
+                arrowCol = !enabled ? QColor(0x94, 0xA3, 0xB8) : QColor(0x7E, 0x22, 0xCE);
+            }
+
+            QPainter p(cb);
+            p.setRenderHint(QPainter::Antialiasing, true);
+            p.setRenderHint(QPainter::TextAntialiasing, true);
+            p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+            const QRectF r = QRectF(cb->rect()).adjusted(0.75, 0.75, -0.75, -0.75);
+            QPainterPath path;
+            path.addRoundedRect(r, radius, radius);
+            p.fillPath(path, bg);
+
+            constexpr double arrowW = 28.0;
+            const QRectF arrowZone(r.right() - arrowW, r.top(), arrowW, r.height());
+            if (arrowBg.alpha() > 0) {
+                p.save();
+                p.setClipPath(path);
+                p.fillRect(arrowZone, arrowBg);
+                p.restore();
+            }
+
+            p.setPen(QPen(border, (popupOpen || hovered) ? 1.3 : 1.0));
+            p.setBrush(Qt::NoBrush);
+            p.drawPath(path);
+
+            // Subtle separator between text and chevron pill
+            p.setPen(QPen(darkTheme_ ? QColor(255, 255, 255, 24) : QColor(15, 23, 42, 22), 1.0));
+            p.drawLine(QPointF(arrowZone.left(), r.top() + 5.0), QPointF(arrowZone.left(), r.bottom() - 5.0));
+
+            // Anti-aliased chevron vector
+            const QPointF c = arrowZone.center();
+            const double dy = popupOpen ? -2.0 : 2.0;
+            QPainterPath chev;
+            chev.moveTo(c.x() - 4.2, c.y() - dy);
+            chev.lineTo(c.x(), c.y() + dy);
+            chev.lineTo(c.x() + 4.2, c.y() - dy);
+            p.setPen(QPen(arrowCol, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawPath(chev);
+
+            // Optional item icon + elided text
+            QRectF textRect(r.left() + 10.0, r.top(), std::max(0.0, arrowZone.left() - r.left() - 16.0), r.height());
+            const int curIdx = cb->currentIndex();
+            const QIcon ic = (curIdx >= 0) ? cb->itemIcon(curIdx) : QIcon();
+            if (!ic.isNull()) {
+                const QRect icRect(qRound(textRect.left()), qRound(textRect.center().y() - 8.0), 16, 16);
+                ic.paint(&p, icRect, Qt::AlignCenter, enabled ? QIcon::Normal : QIcon::Disabled);
+                textRect.adjust(22.0, 0.0, 0.0, 0.0);
+            }
+
+            p.setFont(cb->font());
+            p.setPen(textCol);
+            const QFontMetricsF fm(cb->font());
+            const QString elided = fm.elidedText(cb->currentText(), Qt::ElideRight, std::max(0.0, textRect.width()));
+            p.drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter, elided);
+            return true;
+        }
+
         auto* btn = qobject_cast<QPushButton*>(watched);
         if (!btn || btn->property("skipSmoothPaint").toBool()) {
             return QObject::eventFilter(watched, event);
@@ -112,6 +217,12 @@ protected:
                     border = hovered ? QColor(251, 113, 133, 180) : QColor(244, 63, 94, 110);
                     textCol = enabled ? QColor(0xFD, 0xA4, 0xAF) : QColor(255, 255, 255, 100);
                 }
+            } else if (name == QStringLiteral("brandSoftBtn")) {
+                bg = !enabled ? QColor(255, 255, 255, 10)
+                              : (pressed ? QColor(147, 51, 234, 120)
+                                         : (hovered ? QColor(168, 85, 247, 78) : QColor(168, 85, 247, 42)));
+                border = hovered ? QColor(216, 180, 254, 210) : QColor(192, 132, 252, 135);
+                textCol = enabled ? QColor(0xF3, 0xE8, 0xFF) : QColor(255, 255, 255, 105);
             } else if (name == QStringLiteral("starBtnActive") || (name == QStringLiteral("starBtn") && checked)) {
                 bg = hovered ? QColor(250, 204, 21, 56) : QColor(250, 204, 21, 38);
                 border = QColor(250, 204, 21, 155);
@@ -143,6 +254,13 @@ protected:
                                          : (hovered ? QColor(0x93, 0x33, 0xEA) : QColor(0xA8, 0x55, 0xF7)));
                 border = bg;
                 textCol = Qt::white;
+            } else if (name == QStringLiteral("brandSoftBtn")) {
+                bg = !enabled ? QColor(0xF8, 0xFA, 0xFC)
+                              : (pressed ? QColor(0xDD, 0xD6, 0xFE)
+                                         : (hovered ? QColor(0xED, 0xE9, 0xFE) : QColor(0xF5, 0xF3, 0xFF)));
+                border = !enabled ? QColor(0xE2, 0xE8, 0xF0)
+                                  : (hovered ? QColor(0xA8, 0x55, 0xF7) : QColor(0xC0, 0x84, 0xFC));
+                textCol = enabled ? QColor(0x6B, 0x21, 0xA8) : QColor(0x94, 0xA3, 0xB8);
             } else if (name == QStringLiteral("dangerBtn")) {
                 if (checked) {
                     bg = hovered ? QColor(0xDC, 0x26, 0x26) : QColor(0xE1, 0x1D, 0x48);
@@ -275,16 +393,25 @@ inline SmoothButtonFilter* installSmoothButtons(QWidget* root, bool darkTheme) {
             btn->installEventFilter(filter);
         }
     }
+    const QList<QComboBox*> combos = root->findChildren<QComboBox*>();
+    for (QComboBox* cb : combos) {
+        if (cb && !cb->property("skipSmoothPaint").toBool()) {
+            cb->installEventFilter(filter);
+        }
+    }
     return filter;
 }
 
 // Horizontally & vertically centered thumbnail strip delegate with #A855F7 brand active highlight
 class FilmstripDelegate : public QStyledItemDelegate {
 public:
+    using ThumbProvider = std::function<QPixmap(const QString&)>;
+
     explicit FilmstripDelegate(bool darkTheme, QObject* parent = nullptr)
         : QStyledItemDelegate(parent), darkTheme_(darkTheme) {}
 
     void setDarkTheme(bool darkTheme) { darkTheme_ = darkTheme; }
+    void setThumbnailProvider(ThumbProvider provider) { thumbProvider_ = std::move(provider); }
 
     QSize sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const override {
         return QSize(52, 40);
@@ -311,6 +438,9 @@ public:
 
         const QRectF thumbBox = cell.adjusted(3.0, 3.0, -3.0, -3.0);
         QPixmap pm = index.data(Qt::UserRole + 5).value<QPixmap>();
+        if (pm.isNull() && thumbProvider_) {
+            pm = thumbProvider_(index.data(Qt::UserRole).toString());
+        }
         if (pm.isNull()) {
             const QIcon ic = index.data(Qt::DecorationRole).value<QIcon>();
             if (!ic.isNull()) {
@@ -327,6 +457,10 @@ public:
             clip.addRoundedRect(dst, 3.0, 3.0);
             painter->setClipPath(clip);
             painter->drawPixmap(dst, pm, QRectF(0.0, 0.0, pm.width(), pm.height()));
+        } else {
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(darkTheme_ ? QColor(42, 46, 58) : QColor(212, 212, 216));
+            painter->drawRoundedRect(thumbBox, 3.0, 3.0);
         }
 
         painter->restore();
@@ -334,6 +468,37 @@ public:
 
 private:
     bool darkTheme_ = false;
+    ThumbProvider thumbProvider_;
 };
+
+void revealFileInExplorer(const QString& filePath);
+
+inline void copyPhotosToClipboard(const QStringList& filePaths, const QImage& singleRenderedImage = QImage()) {
+    QClipboard* cb = QApplication::clipboard();
+    if (!cb) return;
+    auto* mime = new QMimeData();
+    if (!singleRenderedImage.isNull() && filePaths.size() <= 1) {
+        mime->setImageData(singleRenderedImage);
+    }
+    QList<QUrl> urls;
+    urls.reserve(filePaths.size());
+    for (const QString& fp : filePaths) {
+        if (!fp.isEmpty() && QFileInfo::exists(fp)) {
+            urls.append(QUrl::fromLocalFile(QFileInfo(fp).absoluteFilePath()));
+        }
+    }
+    if (!urls.isEmpty()) {
+        mime->setUrls(urls);
+    }
+    if (mime->hasImage() || mime->hasUrls()) {
+        cb->setMimeData(mime);
+    } else {
+        delete mime;
+    }
+}
+
+inline void copyPhotoToClipboard(const QString& filePath, const QImage& renderedImage = QImage()) {
+    copyPhotosToClipboard(filePath.isEmpty() ? QStringList{} : QStringList{filePath}, renderedImage);
+}
 
 } // namespace lumina

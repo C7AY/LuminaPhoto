@@ -52,7 +52,10 @@ enum class ViewerIconKind {
     Settings,
     WindowShrink,
     WindowExpand,
-    Close
+    Close,
+    Folder,
+    Copy,
+    Edit
 };
 
 void drawViewerVectorGlyph(QPainter& p, ViewerIconKind kind, const QRectF& box, const QColor& color) {
@@ -236,6 +239,40 @@ void drawViewerVectorGlyph(QPainter& p, ViewerIconKind kind, const QRectF& box, 
             const double d = s * 0.24;
             p.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d));
             p.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d));
+            break;
+        }
+        case ViewerIconKind::Folder: {
+            QPainterPath folder;
+            folder.moveTo(cx - s * 0.34, cy - s * 0.25);
+            folder.lineTo(cx - s * 0.06, cy - s * 0.25);
+            folder.lineTo(cx + s * 0.04, cy - s * 0.14);
+            folder.lineTo(cx + s * 0.34, cy - s * 0.14);
+            folder.lineTo(cx + s * 0.34, cy + s * 0.26);
+            folder.lineTo(cx - s * 0.34, cy + s * 0.26);
+            folder.closeSubpath();
+            p.drawPath(folder);
+            break;
+        }
+        case ViewerIconKind::Copy: {
+            const QRectF front(cx - s * 0.14, cy - s * 0.18, s * 0.44, s * 0.50);
+            p.drawRoundedRect(front, 2.0, 2.0);
+            p.drawLine(QPointF(cx - s * 0.03, cy + s * 0.01), QPointF(cx + s * 0.20, cy + s * 0.01));
+            p.drawLine(QPointF(cx - s * 0.03, cy + s * 0.15), QPointF(cx + s * 0.14, cy + s * 0.15));
+            QPainterPath back;
+            back.moveTo(cx - s * 0.23, cy + s * 0.18);
+            back.lineTo(cx - s * 0.30, cy + s * 0.18);
+            back.lineTo(cx - s * 0.30, cy - s * 0.32);
+            back.lineTo(cx + s * 0.13, cy - s * 0.32);
+            back.lineTo(cx + s * 0.13, cy - s * 0.26);
+            p.drawPath(back);
+            break;
+        }
+        case ViewerIconKind::Edit: {
+            p.drawLine(QPointF(cx - s * 0.28, cy + s * 0.26), QPointF(cx - s * 0.22, cy + s * 0.06));
+            p.drawLine(QPointF(cx - s * 0.22, cy + s * 0.06), QPointF(cx + s * 0.18, cy - s * 0.30));
+            p.drawLine(QPointF(cx + s * 0.18, cy - s * 0.30), QPointF(cx + s * 0.30, cy - s * 0.18));
+            p.drawLine(QPointF(cx + s * 0.30, cy - s * 0.18), QPointF(cx - s * 0.10, cy + s * 0.18));
+            p.drawLine(QPointF(cx - s * 0.10, cy + s * 0.18), QPointF(cx - s * 0.28, cy + s * 0.26));
             break;
         }
     }
@@ -644,6 +681,7 @@ QuickViewerWindow::QuickViewerWindow(LibraryDatabase* db,
     midRow->setSpacing(14);
 
     canvas_ = new ViewerCanvasWidget(central);
+    canvas_->setContextMenuPolicy(Qt::CustomContextMenu);
 
     psdDrawer_ = new QWidget(central);
     psdDrawer_->setObjectName(QStringLiteral("psdDrawer"));
@@ -674,11 +712,34 @@ QuickViewerWindow::QuickViewerWindow(LibraryDatabase* db,
     midRow->addWidget(psdDrawer_);
     root->addLayout(midRow, 1);
 
-    // Filename, dimensions & zoom info centered above bottom dock
+    // Filename, dimensions, zoom info + folder reveal & copy image actions centered above bottom dock
+    auto* infoRow = new QHBoxLayout();
+    infoRow->setSpacing(8);
+    infoRow->addStretch();
+
     metaLabel_ = new QLabel(central);
     metaLabel_->setAlignment(Qt::AlignCenter);
     metaLabel_->setStyleSheet(QStringLiteral("color: #E4E4E7; font-size: 12px; font-weight: 600; background: transparent;"));
-    root->addWidget(metaLabel_);
+
+    revealBtn_ = new QPushButton(central);
+    revealBtn_->setObjectName(QStringLiteral("brandSoftBtn"));
+    revealBtn_->setIcon(makeViewerIcon(ViewerIconKind::Folder, QColor(0xC0, 0x84, 0xFC), 15));
+    revealBtn_->setIconSize(QSize(15, 15));
+    revealBtn_->setFixedHeight(28);
+    revealBtn_->setFocusPolicy(Qt::NoFocus);
+
+    copyPhotoBtn_ = new QPushButton(central);
+    copyPhotoBtn_->setObjectName(QStringLiteral("primaryBtn"));
+    copyPhotoBtn_->setIcon(makeViewerIcon(ViewerIconKind::Copy, Qt::white, 15));
+    copyPhotoBtn_->setIconSize(QSize(15, 15));
+    copyPhotoBtn_->setFixedHeight(28);
+    copyPhotoBtn_->setFocusPolicy(Qt::NoFocus);
+
+    infoRow->addWidget(metaLabel_);
+    infoRow->addWidget(revealBtn_);
+    infoRow->addWidget(copyPhotoBtn_);
+    infoRow->addStretch();
+    root->addLayout(infoRow);
 
     // Bottom Picasa Photo Viewer Dock (uniform 36px height on every button/badge + centered filmstrip)
     static constexpr int kDockH = 36;
@@ -807,6 +868,11 @@ QuickViewerWindow::QuickViewerWindow(LibraryDatabase* db,
             toggleWindowedMode(true);
         }
     });
+    connect(canvas_, &QWidget::customContextMenuRequested, this, &QuickViewerWindow::showCanvasContextMenu);
+    connect(revealBtn_, &QPushButton::clicked, this, [this]() {
+        revealFileInExplorer(currentRecord_.filePath);
+    });
+    connect(copyPhotoBtn_, &QPushButton::clicked, this, &QuickViewerWindow::copyCurrentPhoto);
 
     connect(canvas_, &ViewerCanvasWidget::zoomChanged, this, [this](double scale, bool fitMode) {
         const int pct = std::max(1, qRound(scale * 100.0));
@@ -1344,6 +1410,7 @@ void QuickViewerWindow::updateMetaAndZoomDisplay() {
     const QString displayName = currentRecord_.fileName.isEmpty()
                                     ? QFileInfo(currentRecord_.filePath).fileName()
                                     : currentRecord_.fileName;
+
     if (!currentError_.isEmpty() || rawImage_.isNull()) {
         metaLabel_->setText(QString("%1  ·  Ошибка загрузки  ·  %2 / %3")
                                 .arg(displayName)
@@ -1361,6 +1428,59 @@ void QuickViewerWindow::updateMetaAndZoomDisplay() {
                             .arg(currentIndex_ + 1)
                             .arg(siblingFiles_.size())
                             .arg(currentIsPsd_ ? "  ·  PSD" : ""));
+}
+
+void QuickViewerWindow::copyCurrentPhoto() {
+    if (currentRecord_.filePath.isEmpty() && rawImage_.isNull()) return;
+    QImage outImg;
+    if (!activeLayerImage_.isNull()) {
+        outImg = activeLayerImage_;
+    } else if (!rawImage_.isNull()) {
+        outImg = currentRecord_.edits.isDefault()
+                     ? rawImage_
+                     : ImageLoader::applyEdits(rawImage_, currentRecord_.edits);
+    }
+    copyPhotoToClipboard(currentRecord_.filePath, outImg);
+    if (copyPhotoBtn_) {
+        copyPhotoBtn_->setText(trUi(QStringLiteral("Скопировано ✓"), QStringLiteral("Copied ✓")));
+        QTimer::singleShot(1400, copyPhotoBtn_, [this]() {
+            if (copyPhotoBtn_) {
+                copyPhotoBtn_->setText(trUi(QStringLiteral("Копировать"), QStringLiteral("Copy")));
+            }
+        });
+    }
+}
+
+void QuickViewerWindow::showCanvasContextMenu(const QPoint& pos) {
+    QMenu menu(this);
+    QAction* revealAct = menu.addAction(
+        makeViewerIcon(ViewerIconKind::Folder, QColor(0xC0, 0x84, 0xFC), 16),
+        trUi(QStringLiteral("Открыть папку с файлом"), QStringLiteral("Open Containing Folder")));
+    QAction* copyPhotoAct = menu.addAction(
+        makeViewerIcon(ViewerIconKind::Copy, QColor(0xC0, 0x84, 0xFC), 16),
+        trUi(QStringLiteral("Копировать (Ctrl+C)"), QStringLiteral("Copy (Ctrl+C)")));
+    menu.addSeparator();
+    QAction* openEdAct = menu.addAction(
+        makeViewerIcon(ViewerIconKind::Edit, QColor(0xA8, 0x55, 0xF7), 16),
+        trUi(QStringLiteral("Открыть в редакторе Lumina"), QStringLiteral("Open in Lumina Editor")));
+    QAction* starAct = menu.addAction(
+        makeViewerIcon(currentRecord_.starred ? ViewerIconKind::StarOutline : ViewerIconKind::StarFilled,
+                       currentRecord_.starred ? QColor(0x94, 0xA3, 0xB8) : QColor(0xFA, 0xCC, 0x15), 16),
+        currentRecord_.starred
+            ? trUi(QStringLiteral("Убрать из избранного (S)"), QStringLiteral("Remove from Favorites (S)"))
+            : trUi(QStringLiteral("В избранное (S)"), QStringLiteral("Add to Favorites (S)")));
+
+    QAction* chosen = menu.exec(canvas_->mapToGlobal(pos));
+    if (!chosen) return;
+    if (chosen == revealAct) {
+        revealFileInExplorer(currentRecord_.filePath);
+    } else if (chosen == copyPhotoAct) {
+        copyCurrentPhoto();
+    } else if (chosen == openEdAct) {
+        emit openInLibraryRequested(currentRecord_.filePath);
+    } else if (chosen == starAct) {
+        toggleStar();
+    }
 }
 
 void QuickViewerWindow::updateStarButton() {
@@ -1399,6 +1519,14 @@ void QuickViewerWindow::retranslateUi() {
     if (closeBtn_) closeBtn_->setToolTip(trUi(QStringLiteral("Закрыть (Esc)"), QStringLiteral("Close (Esc)")));
     if (psdHeader_) psdHeader_->setText(trUi(QStringLiteral("Слои PSD (клик для просмотра)"), QStringLiteral("PSD Layers (click to preview)")));
     if (exportLayerBtn_) exportLayerBtn_->setText(trUi(QStringLiteral("Экспортировать слой PNG"), QStringLiteral("Export PNG Layer")));
+    if (revealBtn_) {
+        revealBtn_->setText(trUi(QStringLiteral("Открыть папку"), QStringLiteral("Open Folder")));
+        revealBtn_->setToolTip(trUi(QStringLiteral("Открыть папку, где находится файл"), QStringLiteral("Open folder containing this file")));
+    }
+    if (copyPhotoBtn_) {
+        copyPhotoBtn_->setText(trUi(QStringLiteral("Копировать"), QStringLiteral("Copy")));
+        copyPhotoBtn_->setToolTip(trUi(QStringLiteral("Копировать изображение в буфер обмена (Ctrl+C)"), QStringLiteral("Copy image to clipboard (Ctrl+C)")));
+    }
     if (auto* zi = findChild<QPushButton*>(QStringLiteral("zoomInBtn"))) zi->setToolTip(trUi(QStringLiteral("Увеличить (+ / ↑)"), QStringLiteral("Zoom in (+ / ↑)")));
     if (auto* zo = findChild<QPushButton*>(QStringLiteral("zoomOutBtn"))) zo->setToolTip(trUi(QStringLiteral("Уменьшить (− / ↓)"), QStringLiteral("Zoom out (− / ↓)")));
     if (fitBtn_) {
@@ -1446,6 +1574,11 @@ void QuickViewerWindow::rotateImage(int deltaDeg) {
 }
 
 void QuickViewerWindow::keyPressEvent(QKeyEvent* event) {
+    if (event->matches(QKeySequence::Copy) || ((event->modifiers() & Qt::ControlModifier) && event->key() == Qt::Key_C)) {
+        copyCurrentPhoto();
+        event->accept();
+        return;
+    }
     if (event->key() == Qt::Key_Escape) {
         close();
     } else if (event->key() == Qt::Key_Right && !siblingFiles_.isEmpty()) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FaceRecognizer.h"
 #include "PhotoModels.h"
 #include <QDateTime>
 #include <QList>
@@ -43,7 +44,8 @@ public:
     QList<PhotoRecord> queryPhotos(const QString& filterFolder = {},
                                      qint64 filterAlbumId = 0,
                                      bool onlyStarred = false,
-                                     const QString& searchText = {});
+                                     const QString& searchText = {},
+                                     qint64 filterPersonId = 0);
     QList<FolderSummary> listFolders();
     QList<AlbumRecord> listAlbums();
     QPair<int, int> countCollectionStats();
@@ -54,15 +56,39 @@ public:
     bool setEdits(const QString& filePath, const PhotoEdits& edits);
     bool clearPhotoMetadata(const QString& filePath);
 
-    qint64 createAlbum(const QString& name, const QString& iconKey = {});
-    bool setAlbumIcon(qint64 albumId, const QString& iconKey);
+    qint64 createAlbum(const QString& name, const QString& iconKey = {}, const QString& iconColor = {});
+    bool setAlbumIcon(qint64 albumId, const QString& iconKey, const QString& iconColor = {});
     bool addPhotoToAlbum(qint64 photoId, qint64 albumId);
+    bool removePhotosFromAlbum(const QList<qint64>& photoIds, qint64 albumId);
     bool deleteAlbum(qint64 albumId);
     bool removePhotoFromLibrary(const QString& filePath);
     bool hasSubfoldersInLibrary(const QString& folderPath);
     QStringList removeFolderFromLibrary(const QString& folderPath, bool includeSubfolders = false);
     QList<QPair<qint64, QString>> listAllPhotoIdsAndPaths();
     QStringList removePhotosByIds(const QList<qint64>& ids);
+
+    // Picasa-style People & Faces recognition & clustering
+    QList<QPair<qint64, QString>> listUnscannedPhotos(int limit = 16);
+    int countUnscannedPhotos();
+    bool resetAllFacesAndScanFlags();
+    bool markPhotoFacesScanned(qint64 photoId);
+    int saveDetectedFacesForPhoto(qint64 photoId, const QList<DetectedFace>& detected);
+    QList<PersonRecord> listPeople(bool includeHidden = false);
+    QList<FaceRecord> listFacesForPerson(qint64 personId);
+    QList<FaceRecord> listAllFaces(const QString& searchText = {});
+    bool renamePerson(qint64 personId, const QString& newName);
+    bool mergePeople(qint64 targetPersonId, qint64 sourcePersonId);
+    int autoClusterPeople(double threshold = 0.76);
+    bool rejectPersonMergePair(qint64 personIdA, qint64 personIdB);
+    QList<PersonMergeSuggestion> listMergeSuggestions(double minSimilarity = 0.62, int maxCount = 24);
+    QList<QPair<PersonRecord, double>> listMergeCandidatesFor(qint64 personId);
+    bool removePhotosFromPerson(qint64 personId, const QList<qint64>& photoIds);
+    qint64 movePhotosToPerson(qint64 fromPersonId,
+                              const QList<qint64>& photoIds,
+                              qint64 targetPersonId,
+                              const QString& newPersonName = {});
+    bool setPersonHidden(qint64 personId, bool hidden);
+    bool deleteFace(qint64 faceId);
 
 private:
     QSqlDatabase db_;
