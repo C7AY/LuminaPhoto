@@ -12,6 +12,11 @@
 #include <QPushButton>
 #include <QRectF>
 #include <QStringList>
+#include <QTimer>
+#ifdef LUMINA_HAS_QT_SVG
+#include <QSvgRenderer>
+#endif
+#include <memory>
 
 namespace lumina {
 
@@ -22,6 +27,10 @@ public:
     explicit ViewerCanvasWidget(QWidget* parent = nullptr);
 
     void setImage(const QImage& img, bool resetView = true);
+    void setVectorSvg(const QString& svgFilePath,
+                      const QImage& rasterFallback,
+                      int rotationDeg,
+                      bool resetView = true);
     void setErrorText(const QString& text);
     void setFitToWindow(bool fit);
     void setActualSize();
@@ -53,6 +62,14 @@ private:
 
     QPixmap pixmap_;
     bool hasAlpha_ = false;
+    bool svgActive_ = false;
+    int svgRotationDeg_ = 0;
+    qint64 lastSvgRenderMs_ = 0;
+    bool svgInteractiveGesture_ = false;
+    QTimer* svgRefineTimer_ = nullptr;
+#ifdef LUMINA_HAS_QT_SVG
+    std::shared_ptr<QSvgRenderer> svgRenderer_;
+#endif
     CanvasBackdropMode backdropMode_ = CanvasBackdropMode::None;
     QString errorText_;
     bool fitToWindow_ = true;
@@ -104,6 +121,8 @@ private:
     void exportSelectedPsdLayer();
     void showExportFormatMenu();
     void exportViewerImage(const QString& forcedExt = QString());
+    void showCanvasContextMenu(const QPoint& pos);
+    void copyCurrentPhoto();
     void retranslateUi();
 
     LibraryDatabase* db_;
@@ -116,6 +135,7 @@ private:
     QImage activeLayerImage_;
     QList<PsdLayerInfo> psdLayerDetails_;
     bool currentIsPsd_ = false;
+    bool currentIsSvg_ = false;
     bool currentIsAnimated_ = false;
     QMovie* movie_ = nullptr;
     bool firstAnimFrame_ = false;
@@ -128,6 +148,8 @@ private:
     QWidget* psdDrawer_ = nullptr;
     QLabel* psdHeader_ = nullptr;
     QLabel* metaLabel_ = nullptr;
+    QPushButton* revealBtn_ = nullptr;
+    QPushButton* copyPhotoBtn_ = nullptr;
     QLabel* zoomPctLabel_ = nullptr;
     QListWidget* filmstrip_ = nullptr;
     QListWidget* psdLayerList_ = nullptr;

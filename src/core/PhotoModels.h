@@ -85,6 +85,13 @@ struct EffectLayer {
     int textSize = 36;
     QString textColor = QStringLiteral("#FFFFFF");
 
+    // Region selection properties (normalized [0..1] box, used by Pixelate)
+    bool regionEnabled = false;
+    double regionL = 0.25;
+    double regionT = 0.25;
+    double regionR = 0.75;
+    double regionB = 0.75;
+
     static EffectLayer create(EffectPreset p, int initIntensity = 80, int initParam2 = 50) {
         EffectLayer layer;
         layer.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -123,6 +130,13 @@ struct EffectLayer {
             o["textSize"] = textSize;
             o["textColor"] = textColor;
         }
+        if (regionEnabled) {
+            o["regionEnabled"] = true;
+            o["regionL"] = regionL;
+            o["regionT"] = regionT;
+            o["regionR"] = regionR;
+            o["regionB"] = regionB;
+        }
         return o;
     }
 
@@ -141,6 +155,11 @@ struct EffectLayer {
         l.posY = o["posY"].toDouble(0.86);
         l.textSize = o["textSize"].toInt(36);
         l.textColor = o["textColor"].toString(QStringLiteral("#FFFFFF"));
+        l.regionEnabled = o["regionEnabled"].toBool(false);
+        l.regionL = qBound(0.0, o["regionL"].toDouble(0.25), 0.96);
+        l.regionT = qBound(0.0, o["regionT"].toDouble(0.25), 0.96);
+        l.regionR = qBound(l.regionL + 0.02, o["regionR"].toDouble(0.75), 1.0);
+        l.regionB = qBound(l.regionT + 0.02, o["regionB"].toDouble(0.75), 1.0);
         return l;
     }
 };
@@ -306,6 +325,7 @@ struct ExifMetadata {
     bool hasAiMetadata = false;
     QStringList psdLayers;
     QList<PsdLayerInfo> psdLayerDetails;
+    QList<int> icoSizes;
 };
 
 struct PhotoRecord {
@@ -327,6 +347,7 @@ struct AlbumRecord {
     qint64 id = 0;
     QString name;
     QString iconKey;
+    QString iconColor;
     int photoCount = 0;
     QString previewFilePath;
 };
@@ -336,6 +357,36 @@ struct FolderSummary {
     QString displayName;
     int photoCount = 0;
     QString previewFilePath;
+};
+
+struct PersonRecord {
+    qint64 id = 0;
+    QString name;
+    int faceCount = 0;
+    int photoCount = 0;
+    qint64 coverFaceId = 0;
+    QByteArray coverThumbPng;
+    bool hidden = false;
+};
+
+struct FaceRecord {
+    qint64 id = 0;
+    qint64 photoId = 0;
+    qint64 personId = 0;
+    QString personName;
+    QString filePath;
+    QString fileName;
+    double normX = 0.0;
+    double normY = 0.0;
+    double normW = 0.0;
+    double normH = 0.0;
+    QByteArray thumbPng;
+};
+
+struct PersonMergeSuggestion {
+    PersonRecord primary;
+    PersonRecord secondary;
+    double similarity = 0.0;
 };
 
 } // namespace lumina

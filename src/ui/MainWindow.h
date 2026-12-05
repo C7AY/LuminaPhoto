@@ -2,8 +2,11 @@
 
 #include "../core/LibraryDatabase.h"
 #include "../core/PhotoModels.h"
+#include <QCache>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QElapsedTimer>
+#include <QFont>
 #include <QHash>
 #include <QImage>
 #include <QLabel>
@@ -18,6 +21,7 @@
 #include <QPushButton>
 #include <QRectF>
 #include <QSet>
+#include <QIntValidator>
 #include <QSlider>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -26,6 +30,7 @@
 #include <QTimer>
 #include <array>
 #include <cstdint>
+#include <functional>
 
 namespace lumina {
 
@@ -125,21 +130,49 @@ public:
 
     QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override;
     void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override;
+
+private:
+    QFont psdFont_;
+    QFont cardFontNormal_;
+    QFont cardFontSelected_;
+};
+
+class SidebarItemDelegate : public QStyledItemDelegate {
+    Q_OBJECT
+public:
+    explicit SidebarItemDelegate(QObject* parent = nullptr);
+
+    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override;
+    void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override;
 };
 
 class PhotoGridWidget : public QListWidget {
     Q_OBJECT
 public:
+    using ThumbProvider = std::function<QPixmap(const QString&)>;
+
     explicit PhotoGridWidget(QWidget* parent = nullptr);
+
+    void setThumbnailProvider(ThumbProvider provider);
+    QPixmap thumbnailForPath(const QString& filePath) const;
+    QPixmap preparedThumbnailForCard(const QString& filePath, const QRect& thumbR, QRect& dstRectOut) const;
+    void invalidatePreparedThumbnail(const QString& filePath);
+    void clearPreparedThumbnails();
 
     int hoveredRow() const { return hoveredRow_; }
     int hoveredBtn() const { return hoveredBtn_; } // 0 = none, 1 = plus, 2 = star
+    void syncGridGeometry(int thumbSize);
+    void resetSmoothScroll();
 
 signals:
     void cardPlusClicked(int row, const QPoint& globalPos);
     void cardStarClicked(int row);
+    void viewportLayoutChanged();
 
 protected:
+    void resizeEvent(QResizeEvent* event) override;
+    void showEvent(QShowEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
@@ -148,11 +181,25 @@ protected:
 
 private:
     int hitCornerButton(const QPoint& pos, QModelIndex* idxOut = nullptr) const;
+    void stepSmoothScroll();
 
+    ThumbProvider thumbProvider_;
+    QTimer* smoothScrollTimer_ = nullptr;
+    QElapsedTimer smoothScrollClock_;
+    double smoothScrollCur_ = 0.0;
+    double smoothScrollTarget_ = 0.0;
+    bool smoothScrollActive_ = false;
+    mutable QCache<QString, QPixmap> readyThumbCache_;
+    mutable QSize readyCacheThumbSize_;
+    mutable qreal readyCacheDpr_ = 1.0;
     int hoveredRow_ = -1;
     int hoveredBtn_ = 0;
     int pressedRow_ = -1;
     int pressedBtn_ = 0;
+    int lastThumbSize_ = 176;
+    int lastLayoutW_ = -1;
+    int lastCellW_ = -1;
+    int lastCellH_ = -1;
 };
 
 // Interactive Editor Canvas: supports Fit/1:1/Wheel/Center zoom, anytime drag panning,
@@ -166,6 +213,7 @@ public:
     void setActualSizeMode(bool actual);
     void zoomByCenter(double factor);
     void setCropMode(bool enabled, double l, double t, double r, double b);
+    void setRegionMode(bool enabled, double l, double t, double r, double b);
     void setLiveTextLayer(const EffectLayer* layer);
     void setShowGrid(bool show);
     void setEyedropperMode(bool enabled);
@@ -173,11 +221,14 @@ public:
 
     bool isActualSize() const { return actualSize_; }
     bool isCropMode() const { return cropMode_; }
+    bool isRegionMode() const { return regionMode_; }
     bool isDraggingText() const { return activeDrag_ == DragHandle::DragText; }
     CanvasBackdropMode backdropMode() const { return backdropMode_; }
 
 signals:
     void cropRectAdjusted(double l, double t, double r, double b);
+    void regionDragStarted();
+    void regionRectAdjusted(double l, double t, double r, double b, bool finalCommit);
     void textPositionDragStarted();
     void textPositionCommitted(double normX, double normY);
     void colorPicked(const QColor& color);
@@ -211,6 +262,7 @@ private:
     double effectiveScale() const;
     QRectF imageScreenRect() const;
     QRectF cropScreenRect(const QRectF& imgRect) const;
+    QRectF regionScreenRect(const QRectF& imgRect) const;
     DragHandle hitTestCropHandle(const QPointF& pos, const QRectF& cropRect) const;
     void updateCursorForPos(const QPointF& pos);
 
@@ -228,6 +280,12 @@ private:
     double cropT_ = 0.0;
     double cropR_ = 1.0;
     double cropB_ = 1.0;
+
+    bool regionMode_ = false;
+    double regionL_ = 0.25;
+    double regionT_ = 0.25;
+    double regionR_ = 0.75;
+    double regionB_ = 0.75;
 
     bool hasLiveText_ = false;
     EffectLayer liveTextLayer_;
@@ -278,9 +336,15 @@ private:
     void reloadPhotoGrid();
     void refreshGridItemIcon(int row);
 
-    // Bounded priority thumbnail queue (visible viewport cards first, zero UI freeze)
+    // Bounded LRU priority thumbnail queue (visible viewport cards + small buffer only)
+    int targetThumbDecodeDim() const;
+    void insertThumbCache(const QString& filePath, const QPixmap& pm, const QSet<QString>& pinnedPaths = QSet<QString>());
+    void removeThumbFromCache(const QString& filePath);
+    void updateSidebarCoverCache(const QString& filePath, const QPixmap& pm);
+    QPair<int, int> visibleGridIndexRange(const QRect& area) const;
     void enqueueThumbnail(const QString& filePath, bool highPriority = false);
     void prioritizeVisibleThumbnails();
+    void prioritizeEditorFilmstripThumbnails();
     void pumpThumbnailQueue();
 
     // Non-blocking background folder scanning with progress dialog
@@ -297,21 +361,40 @@ private:
     void removeMissingPhotoFromView(const QString& filePath);
     void purgePathCaches(const QStringList& paths);
     void onAddSelectedToAlbum();
+    void removeSelectedFromCurrentAlbum();
     void setSelectedStarred(bool starred);
     void toggleRowStarred(int row);
     void showRowAlbumMenu(int row, const QPoint& globalPos);
     void showPhotoGridContextMenu(const QPoint& pos);
+    void copySelectedPhotoToClipboard();
+    void copyCurrentEditorPhoto();
+    void deleteSelectedPhotosFromDisk();
+    void deletePhotosFromDisk(const QList<PhotoRecord>& targets);
+
+    // Picasa-style People & Faces
+    void scheduleFaceScanAsync(int delayMs = 600);
+    void runNextFaceScanBatch();
+    void openPeopleManagerDialog();
+    void updatePersonBanner();
+    void updateTrayBarState();
+    void removePhotosFromCurrentPerson(const QList<qint64>& photoIds);
+    void movePhotosToNewPerson(const QList<qint64>& photoIds);
+    void showMovePhotosToPersonMenu(const QList<qint64>& photoIds, const QPoint& globalPos);
 
     // Editor Actions
     void onOpenEditorForRecord(const PhotoRecord& rec);
     void applyLoadedEditorAsset(const PhotoRecord& rec, const CachedEditorAsset& asset, bool resetView);
     void insertEditorCache(const QString& filePath, const CachedEditorAsset& asset);
+    size_t totalEditorCacheBytes() const;
+    void releaseEditorResourcesOnExit();
     void preloadNeighborInEditor(int delta);
     void stopEditorMovie();
     void startEditorMovieIfAnimated(const QString& filePath, bool isAnimated);
     void openRelativePhotoInEditor(int delta);
     void setCropEditingEnabled(bool enabled, bool resetViewAfterConfirm = true);
-    void updateCropReadout();
+    void setStraightenPanelVisible(bool visible);
+    void updateCropReadout(bool forceSpinSync = false);
+    void applyManualCropDimensions(bool commitFinal = true);
     void updateBackdropButton();
     void cycleBackdropMode();
     void populateEditorThumbnails();
@@ -341,28 +424,39 @@ private:
 
     void pushUndoState();
     void undoLastEdit();
-    void updateUndoButton();
+    void redoLastEdit();
+    void updateUndoRedoButtons();
 
     LibraryDatabase* db_;
     QString currentFolderFilter_;
     qint64 currentAlbumFilter_ = 0;
+    qint64 currentPersonFilter_ = 0;
     bool onlyStarredFilter_ = false;
     QString searchQuery_;
     int thumbSize_ = 176;
     bool collectionCollapsed_ = false;
     bool albumsCollapsed_ = false;
     bool foldersCollapsed_ = false;
+    bool peopleCollapsed_ = false;
     bool sidebarCompact_ = false;
     bool pruneInFlight_ = false;
+    bool faceScanInFlight_ = false;
     qint64 lastPruneMs_ = 0;
 
     QList<PhotoRecord> currentPhotos_;
-    QHash<QString, QImage> thumbImageCache_;
+    QHash<QString, QPixmap> thumbPixmapCache_;
+    QList<QString> thumbCacheOrder_;
+    size_t thumbCacheBytes_ = 0;
+    QHash<QString, QPixmap> sidebarCoverCache_;
+    QSet<QString> sidebarWantedCovers_;
+    QSet<QString> failedThumbs_;
     QSet<QString> pendingThumbs_;
     QSet<QString> inFlightThumbs_;
     QList<QString> thumbQueue_;
+    QTimer* scrollThumbTimer_ = nullptr;
+    QTimer* filmstripThumbTimer_ = nullptr;
 
-    // Fast async editor image & metadata cache (LRU max 5 entries + neighbor preloading)
+    // Byte-budgeted async editor image & metadata cache (LRU max 3 entries / 128 MB)
     QHash<QString, CachedEditorAsset> editorCache_;
     QList<QString> editorCacheOrder_;
     QSet<QString> preloadingEditorPaths_;
@@ -394,6 +488,14 @@ private:
     QPushButton* starredFilterBtn_ = nullptr;
     QSlider* thumbSlider_ = nullptr;
     QStackedWidget* gridContentStack_ = nullptr;
+    QWidget* personBanner_ = nullptr;
+    QLabel* personBannerFace_ = nullptr;
+    QLabel* personBannerTitle_ = nullptr;
+    QLineEdit* personNameEdit_ = nullptr;
+    QPushButton* personSaveBtn_ = nullptr;
+    QPushButton* personMergeBtn_ = nullptr;
+    QPushButton* personManageBtn_ = nullptr;
+    QPushButton* personHideBtn_ = nullptr;
     QLabel* emptyTitle_ = nullptr;
     QLabel* emptyDesc_ = nullptr;
     QPushButton* emptyAddBtn_ = nullptr;
@@ -403,13 +505,22 @@ private:
 
     // Bottom Tray
     QWidget* trayBar_ = nullptr;
+    QWidget* trayPersonRow_ = nullptr;
+    QWidget* trayAlbumRow_ = nullptr;
+    QLabel* trayPersonRowLabel_ = nullptr;
+    QPushButton* trayRemoveFromPersonBtn_ = nullptr;
+    QPushButton* trayCreateNewPersonBtn_ = nullptr;
+    QPushButton* trayMovePersonBtn_ = nullptr;
     QLabel* trayInfoLabel_ = nullptr;
     QPushButton* trayStarBtn_ = nullptr;
     QPushButton* trayUnstarBtn_ = nullptr;
     QLabel* albumLbl_ = nullptr;
     QComboBox* trayAlbumCombo_ = nullptr;
     QPushButton* trayAddToAlbumBtn_ = nullptr;
+    QPushButton* trayRemoveFromAlbumBtn_ = nullptr;
     QPushButton* trayNewAlbBtn_ = nullptr;
+    QPushButton* trayCopyBtn_ = nullptr;
+    QPushButton* trayDeleteDiskBtn_ = nullptr;
     QPushButton* openSelectedBtn_ = nullptr;
     QPushButton* clearSelBtn_ = nullptr;
 
@@ -422,6 +533,7 @@ private:
     QImage editingPreviewLayerImage_;
     QList<PsdLayerInfo> editingPsdLayers_;
     QList<PhotoEdits> undoStack_;
+    QList<PhotoEdits> redoStack_;
     QString selectedLayerId_;
     bool compareOriginal_ = false;
     bool eyedropperActive_ = false;
@@ -429,6 +541,7 @@ private:
     bool dragPreviewActive_ = false;
     bool editorInitialSplitDone_ = false;
     bool editingIsAnimated_ = false;
+    bool cropSpinUndoArmed_ = false;
     QTimer* previewCoalesceTimer_ = nullptr;
     QTimer* dbSaveTimer_ = nullptr;
 
@@ -449,7 +562,12 @@ private:
     QListWidget* editorFilmstrip_ = nullptr;
     EditorCanvasWidget* editorCanvas_ = nullptr;
     QWidget* cropCanvasBar_ = nullptr;
+    QLabel* ccIconLbl_ = nullptr;
     QLabel* ccTitle_ = nullptr;
+    QLineEdit* cropWidthEdit_ = nullptr;
+    QLabel* cropTimesLbl_ = nullptr;
+    QLineEdit* cropHeightEdit_ = nullptr;
+    QLabel* cropPxUnitLbl_ = nullptr;
     QLabel* cropCanvasInfoLabel_ = nullptr;
     QPushButton* canvasApplyCropBtn_ = nullptr;
     QPushButton* canvasResetCropBtn_ = nullptr;
@@ -459,11 +577,14 @@ private:
     QPushButton* rotLeftBtn_ = nullptr;
     QPushButton* rotRightBtn_ = nullptr;
     QLabel* editorMetaStatus_ = nullptr;
+    QPushButton* edRevealBtn_ = nullptr;
+    QPushButton* edCopyPhotoBtn_ = nullptr;
     QPushButton* editorStarBtn_ = nullptr;
     QPushButton* editorCompareBtn_ = nullptr;
     QPushButton* editorZoomBtn_ = nullptr;
     QPushButton* edBackdropBtn_ = nullptr;
     QPushButton* undoBtn_ = nullptr;
+    QPushButton* redoBtn_ = nullptr;
     QPushButton* resetEditsBtn_ = nullptr;
     QPushButton* edRightToggleBtn_ = nullptr;
     QPushButton* edSettingsBtn_ = nullptr;
@@ -494,6 +615,9 @@ private:
     MagneticSliderRow* textLayerSizeRow_ = nullptr;
     QPushButton* textColorBtn_ = nullptr;
     QPushButton* addAnotherTextBtn_ = nullptr;
+    QWidget* pixelateRegionWidget_ = nullptr;
+    QPushButton* pixelateRegionToggleBtn_ = nullptr;
+    QPushButton* pixelateRegionResetBtn_ = nullptr;
     MagneticSliderRow* effectIntensityRow_ = nullptr;
     MagneticSliderRow* effectParam2Row_ = nullptr;
 

@@ -1,10 +1,12 @@
 #include "QuickViewerWindow.h"
+#include "IcoExportDialog.h"
 #include "SettingsDialog.h"
 #include "SmoothUi.h"
 #include "../core/AppSettings.h"
 #include "../core/ImageLoader.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -52,7 +54,10 @@ enum class ViewerIconKind {
     Settings,
     WindowShrink,
     WindowExpand,
-    Close
+    Close,
+    Folder,
+    Copy,
+    Edit
 };
 
 void drawViewerVectorGlyph(QPainter& p, ViewerIconKind kind, const QRectF& box, const QColor& color) {
@@ -238,6 +243,40 @@ void drawViewerVectorGlyph(QPainter& p, ViewerIconKind kind, const QRectF& box, 
             p.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d));
             break;
         }
+        case ViewerIconKind::Folder: {
+            QPainterPath folder;
+            folder.moveTo(cx - s * 0.34, cy - s * 0.25);
+            folder.lineTo(cx - s * 0.06, cy - s * 0.25);
+            folder.lineTo(cx + s * 0.04, cy - s * 0.14);
+            folder.lineTo(cx + s * 0.34, cy - s * 0.14);
+            folder.lineTo(cx + s * 0.34, cy + s * 0.26);
+            folder.lineTo(cx - s * 0.34, cy + s * 0.26);
+            folder.closeSubpath();
+            p.drawPath(folder);
+            break;
+        }
+        case ViewerIconKind::Copy: {
+            const QRectF front(cx - s * 0.14, cy - s * 0.18, s * 0.44, s * 0.50);
+            p.drawRoundedRect(front, 2.0, 2.0);
+            p.drawLine(QPointF(cx - s * 0.03, cy + s * 0.01), QPointF(cx + s * 0.20, cy + s * 0.01));
+            p.drawLine(QPointF(cx - s * 0.03, cy + s * 0.15), QPointF(cx + s * 0.14, cy + s * 0.15));
+            QPainterPath back;
+            back.moveTo(cx - s * 0.23, cy + s * 0.18);
+            back.lineTo(cx - s * 0.30, cy + s * 0.18);
+            back.lineTo(cx - s * 0.30, cy - s * 0.32);
+            back.lineTo(cx + s * 0.13, cy - s * 0.32);
+            back.lineTo(cx + s * 0.13, cy - s * 0.26);
+            p.drawPath(back);
+            break;
+        }
+        case ViewerIconKind::Edit: {
+            p.drawLine(QPointF(cx - s * 0.28, cy + s * 0.26), QPointF(cx - s * 0.22, cy + s * 0.06));
+            p.drawLine(QPointF(cx - s * 0.22, cy + s * 0.06), QPointF(cx + s * 0.18, cy - s * 0.30));
+            p.drawLine(QPointF(cx + s * 0.18, cy - s * 0.30), QPointF(cx + s * 0.30, cy - s * 0.18));
+            p.drawLine(QPointF(cx + s * 0.30, cy - s * 0.18), QPointF(cx - s * 0.10, cy + s * 0.18));
+            p.drawLine(QPointF(cx - s * 0.10, cy + s * 0.18), QPointF(cx - s * 0.28, cy + s * 0.26));
+            break;
+        }
     }
     p.restore();
 }
@@ -316,12 +355,69 @@ private:
 ViewerCanvasWidget::ViewerCanvasWidget(QWidget* parent) : QWidget(parent) {
     setMouseTracking(true);
     setAttribute(Qt::WA_TranslucentBackground, true);
+    svgRefineTimer_ = new QTimer(this);
+    svgRefineTimer_->setSingleShot(true);
+    svgRefineTimer_->setInterval(60);
+    connect(svgRefineTimer_, &QTimer::timeout, this, [this]() {
+        if (svgInteractiveGesture_) {
+            svgInteractiveGesture_ = false;
+            update();
+        }
+    });
 }
 
 void ViewerCanvasWidget::setImage(const QImage& img, bool resetView) {
     errorText_.clear();
+    svgActive_ = false;
+    svgRotationDeg_ = 0;
+    lastSvgRenderMs_ = 0;
+    svgInteractiveGesture_ = false;
+    if (svgRefineTimer_) svgRefineTimer_->stop();
+#ifdef LUMINA_HAS_QT_SVG
+    svgRenderer_.reset();
+#endif
     hasAlpha_ = !img.isNull() && img.hasAlphaChannel();
     pixmap_ = img.isNull() ? QPixmap() : QPixmap::fromImage(img);
+    if (!pixmap_.isNull()) {
+        pixmap_.setDevicePixelRatio(1.0);
+    }
+    if (resetView) {
+        fitToWindow_ = true;
+        panOffset_ = QPointF(0.0, 0.0);
+        zoomFactor_ = computeFitScale();
+    } else {
+        clampPan();
+    }
+    updateHoverCursor(mapFromGlobal(QCursor::pos()));
+    update();
+    emit zoomChanged(effectiveScale(), fitToWindow_);
+}
+
+void ViewerCanvasWidget::setVectorSvg(const QString& svgFilePath,
+                                      const QImage& rasterFallback,
+                                      int rotationDeg,
+                                      bool resetView) {
+    errorText_.clear();
+    svgActive_ = false;
+    svgRotationDeg_ = ((rotationDeg % 360) + 360) % 360;
+    lastSvgRenderMs_ = 0;
+    svgInteractiveGesture_ = false;
+    if (svgRefineTimer_) svgRefineTimer_->stop();
+#ifdef LUMINA_HAS_QT_SVG
+    svgRenderer_.reset();
+    if (!svgFilePath.isEmpty()) {
+        auto renderer = std::make_shared<QSvgRenderer>(svgFilePath);
+        if (renderer->isValid()) {
+            renderer->setAspectRatioMode(Qt::KeepAspectRatio);
+            svgRenderer_ = std::move(renderer);
+            svgActive_ = true;
+        }
+    }
+#else
+    Q_UNUSED(svgFilePath);
+#endif
+    hasAlpha_ = svgActive_ || (!rasterFallback.isNull() && rasterFallback.hasAlphaChannel());
+    pixmap_ = rasterFallback.isNull() ? QPixmap() : QPixmap::fromImage(rasterFallback);
     if (!pixmap_.isNull()) {
         pixmap_.setDevicePixelRatio(1.0);
     }
@@ -340,6 +436,14 @@ void ViewerCanvasWidget::setImage(const QImage& img, bool resetView) {
 void ViewerCanvasWidget::setErrorText(const QString& text) {
     pixmap_ = QPixmap();
     hasAlpha_ = false;
+    svgActive_ = false;
+    svgRotationDeg_ = 0;
+    lastSvgRenderMs_ = 0;
+    svgInteractiveGesture_ = false;
+    if (svgRefineTimer_) svgRefineTimer_->stop();
+#ifdef LUMINA_HAS_QT_SVG
+    svgRenderer_.reset();
+#endif
     errorText_ = text;
     fitToWindow_ = true;
     zoomFactor_ = 1.0;
@@ -386,7 +490,8 @@ void ViewerCanvasWidget::zoomBy(double factor, const QPointF& anchorWidgetPos) {
     if (pixmap_.isNull() || factor <= 0.0) return;
 
     const double oldScale = effectiveScale();
-    const double newScale = std::clamp(oldScale * factor, 0.05, 8.0);
+    const double maxScale = svgActive_ ? 32.0 : 8.0;
+    const double newScale = std::clamp(oldScale * factor, 0.05, maxScale);
     if (qFuzzyCompare(oldScale, newScale)) return;
 
     const QPointF widgetCenter(width() * 0.5, height() * 0.5);
@@ -401,6 +506,11 @@ void ViewerCanvasWidget::zoomBy(double factor, const QPointF& anchorWidgetPos) {
     const double ratio = newScale / oldScale;
     panOffset_ = anchor - delta * ratio - widgetCenter;
     zoomFactor_ = newScale;
+
+    if (svgActive_ && lastSvgRenderMs_ > 35) {
+        svgInteractiveGesture_ = true;
+        if (svgRefineTimer_) svgRefineTimer_->start();
+    }
 
     clampPan();
     updateHoverCursor(anchor);
@@ -484,6 +594,31 @@ void ViewerCanvasWidget::paintEvent(QPaintEvent*) {
         p.fillRect(imgRect.adjusted(0.0, 2.0, 3.0, 6.0), QColor(0, 0, 0, 95));
     }
 
+#ifdef LUMINA_HAS_QT_SVG
+    if (svgActive_ && svgRenderer_ && svgRenderer_->isValid() && !svgInteractiveGesture_) {
+        QElapsedTimer renderTimer;
+        renderTimer.start();
+
+        p.save();
+        p.setClipRect(imgRect.intersected(QRectF(rect())));
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        if (svgRotationDeg_ == 0) {
+            svgRenderer_->render(&p, imgRect);
+        } else {
+            p.translate(imgRect.center());
+            p.rotate(svgRotationDeg_);
+            const bool swapAxes = (svgRotationDeg_ == 90 || svgRotationDeg_ == 270);
+            const double rw = swapAxes ? imgRect.height() : imgRect.width();
+            const double rh = swapAxes ? imgRect.width() : imgRect.height();
+            svgRenderer_->render(&p, QRectF(-rw * 0.5, -rh * 0.5, rw, rh));
+        }
+        p.restore();
+        lastSvgRenderMs_ = renderTimer.elapsed();
+        return;
+    }
+#endif
+
     p.drawPixmap(imgRect, pixmap_, QRectF(0.0, 0.0, pixmap_.width(), pixmap_.height()));
 }
 
@@ -548,6 +683,10 @@ void ViewerCanvasWidget::mouseMoveEvent(QMouseEvent* event) {
                 fitToWindow_ = false;
                 emit zoomChanged(effectiveScale(), false);
             }
+            if (svgActive_ && lastSvgRenderMs_ > 35) {
+                svgInteractiveGesture_ = true;
+                if (svgRefineTimer_) svgRefineTimer_->start();
+            }
             panOffset_ = panStartOffset_ + QPointF(delta);
             clampPan();
             update();
@@ -563,6 +702,11 @@ void ViewerCanvasWidget::mouseReleaseEvent(QMouseEvent* event) {
     if (event->button() == Qt::LeftButton && dragging_) {
         dragging_ = false;
         updateHoverCursor(event->position());
+        if (svgActive_ && svgInteractiveGesture_) {
+            svgInteractiveGesture_ = false;
+            if (svgRefineTimer_) svgRefineTimer_->stop();
+            update();
+        }
         if (!didDrag_ && !pressedInsideImage_) {
             emit backdropClicked();
         }
@@ -644,6 +788,7 @@ QuickViewerWindow::QuickViewerWindow(LibraryDatabase* db,
     midRow->setSpacing(14);
 
     canvas_ = new ViewerCanvasWidget(central);
+    canvas_->setContextMenuPolicy(Qt::CustomContextMenu);
 
     psdDrawer_ = new QWidget(central);
     psdDrawer_->setObjectName(QStringLiteral("psdDrawer"));
@@ -674,11 +819,34 @@ QuickViewerWindow::QuickViewerWindow(LibraryDatabase* db,
     midRow->addWidget(psdDrawer_);
     root->addLayout(midRow, 1);
 
-    // Filename, dimensions & zoom info centered above bottom dock
+    // Filename, dimensions, zoom info + folder reveal & copy image actions centered above bottom dock
+    auto* infoRow = new QHBoxLayout();
+    infoRow->setSpacing(8);
+    infoRow->addStretch();
+
     metaLabel_ = new QLabel(central);
     metaLabel_->setAlignment(Qt::AlignCenter);
     metaLabel_->setStyleSheet(QStringLiteral("color: #E4E4E7; font-size: 12px; font-weight: 600; background: transparent;"));
-    root->addWidget(metaLabel_);
+
+    revealBtn_ = new QPushButton(central);
+    revealBtn_->setObjectName(QStringLiteral("brandSoftBtn"));
+    revealBtn_->setIcon(makeViewerIcon(ViewerIconKind::Folder, QColor(0xC0, 0x84, 0xFC), 15));
+    revealBtn_->setIconSize(QSize(15, 15));
+    revealBtn_->setFixedHeight(28);
+    revealBtn_->setFocusPolicy(Qt::NoFocus);
+
+    copyPhotoBtn_ = new QPushButton(central);
+    copyPhotoBtn_->setObjectName(QStringLiteral("primaryBtn"));
+    copyPhotoBtn_->setIcon(makeViewerIcon(ViewerIconKind::Copy, Qt::white, 15));
+    copyPhotoBtn_->setIconSize(QSize(15, 15));
+    copyPhotoBtn_->setFixedHeight(28);
+    copyPhotoBtn_->setFocusPolicy(Qt::NoFocus);
+
+    infoRow->addWidget(metaLabel_);
+    infoRow->addWidget(revealBtn_);
+    infoRow->addWidget(copyPhotoBtn_);
+    infoRow->addStretch();
+    root->addLayout(infoRow);
 
     // Bottom Picasa Photo Viewer Dock (uniform 36px height on every button/badge + centered filmstrip)
     static constexpr int kDockH = 36;
@@ -807,6 +975,11 @@ QuickViewerWindow::QuickViewerWindow(LibraryDatabase* db,
             toggleWindowedMode(true);
         }
     });
+    connect(canvas_, &QWidget::customContextMenuRequested, this, &QuickViewerWindow::showCanvasContextMenu);
+    connect(revealBtn_, &QPushButton::clicked, this, [this]() {
+        revealFileInExplorer(currentRecord_.filePath);
+    });
+    connect(copyPhotoBtn_, &QPushButton::clicked, this, &QuickViewerWindow::copyCurrentPhoto);
 
     connect(canvas_, &ViewerCanvasWidget::zoomChanged, this, [this](double scale, bool fitMode) {
         const int pct = std::max(1, qRound(scale * 100.0));
@@ -1064,6 +1237,7 @@ void QuickViewerWindow::openFileAt(int index) {
         currentMeta_ = ExifMetadata{};
         psdLayerDetails_.clear();
         currentIsPsd_ = false;
+        currentIsSvg_ = false;
         currentIsAnimated_ = false;
         currentError_ = res.errorMessage;
         canvas_->setErrorText(res.errorMessage);
@@ -1075,11 +1249,13 @@ void QuickViewerWindow::openFileAt(int index) {
         return;
     }
 
+    const QString srcSuffix = QFileInfo(path).suffix().toLower();
     currentError_.clear();
     rawImage_ = res.image;
     currentMeta_ = res.metadata;
     psdLayerDetails_ = res.metadata.psdLayerDetails;
     currentIsPsd_ = res.isPsd;
+    currentIsSvg_ = (srcSuffix == QLatin1String("svg") || srcSuffix == QLatin1String("svgz"));
     currentIsAnimated_ = res.isAnimated;
 
     updateStarButton();
@@ -1187,6 +1363,7 @@ void QuickViewerWindow::showExportFormatMenu() {
         {QStringLiteral("PNG (*.png)"), QStringLiteral("png")},
         {QStringLiteral("JPEG (*.jpg)"), QStringLiteral("jpg")},
         {QStringLiteral("WebP (*.webp)"), QStringLiteral("webp")},
+        {QStringLiteral("ICO (*.ico)"), QStringLiteral("ico")},
         {QStringLiteral("BMP (*.bmp)"), QStringLiteral("bmp")},
         {QStringLiteral("TIFF (*.tif)"), QStringLiteral("tif")},
         {QStringLiteral("GIF (*.gif)"), QStringLiteral("gif")}
@@ -1209,7 +1386,10 @@ void QuickViewerWindow::exportViewerImage(const QString& forcedExt) {
     if (defaultExt.isEmpty()) {
         if (currentIsAnimated_ || srcSuffix == QLatin1String("gif")) {
             defaultExt = QStringLiteral("gif");
-        } else if (srcSuffix == QLatin1String("png") || rawImage_.hasAlphaChannel()) {
+        } else if (srcSuffix == QLatin1String("ico")) {
+            defaultExt = QStringLiteral("ico");
+        } else if (srcSuffix == QLatin1String("svg") || srcSuffix == QLatin1String("svgz") ||
+                   srcSuffix == QLatin1String("png") || rawImage_.hasAlphaChannel()) {
             defaultExt = QStringLiteral("png");
         } else if (srcSuffix == QLatin1String("webp")) {
             defaultExt = QStringLiteral("webp");
@@ -1222,14 +1402,16 @@ void QuickViewerWindow::exportViewerImage(const QString& forcedExt) {
     const QString fPng = QStringLiteral("PNG (*.png)");
     const QString fJpg = QStringLiteral("JPEG (*.jpg *.jpeg)");
     const QString fWebp = QStringLiteral("WebP (*.webp)");
+    const QString fIco = QStringLiteral("ICO (*.ico)");
     const QString fBmp = QStringLiteral("BMP (*.bmp)");
     const QString fTiff = QStringLiteral("TIFF (*.tif *.tiff)");
-    const QString allFilters = QStringList({fGif, fPng, fJpg, fWebp, fBmp, fTiff}).join(QStringLiteral(";;"));
+    const QString allFilters = QStringList({fGif, fPng, fJpg, fWebp, fIco, fBmp, fTiff}).join(QStringLiteral(";;"));
 
     QString selectedFilter = fJpg;
     if (defaultExt == QLatin1String("gif")) selectedFilter = fGif;
     else if (defaultExt == QLatin1String("png")) selectedFilter = fPng;
     else if (defaultExt == QLatin1String("webp")) selectedFilter = fWebp;
+    else if (defaultExt == QLatin1String("ico")) selectedFilter = fIco;
     else if (defaultExt == QLatin1String("bmp")) selectedFilter = fBmp;
     else if (defaultExt == QLatin1String("tif") || defaultExt == QLatin1String("tiff")) selectedFilter = fTiff;
 
@@ -1242,15 +1424,66 @@ void QuickViewerWindow::exportViewerImage(const QString& forcedExt) {
         &selectedFilter
     );
     if (outPath.isEmpty()) return;
-    if (QFileInfo(outPath).suffix().isEmpty()) {
-        outPath += "." + defaultExt;
+
+    QString outExt = QFileInfo(outPath).suffix().toLower();
+    if (outExt.isEmpty()) {
+        if (selectedFilter.contains(QStringLiteral("ICO"), Qt::CaseInsensitive)) outExt = QStringLiteral("ico");
+        else if (selectedFilter.contains(QStringLiteral("PNG"), Qt::CaseInsensitive)) outExt = QStringLiteral("png");
+        else if (selectedFilter.contains(QStringLiteral("WebP"), Qt::CaseInsensitive)) outExt = QStringLiteral("webp");
+        else if (selectedFilter.contains(QStringLiteral("GIF"), Qt::CaseInsensitive)) outExt = QStringLiteral("gif");
+        else if (selectedFilter.contains(QStringLiteral("BMP"), Qt::CaseInsensitive)) outExt = QStringLiteral("bmp");
+        else if (selectedFilter.contains(QStringLiteral("TIFF"), Qt::CaseInsensitive)) outExt = QStringLiteral("tif");
+        else outExt = defaultExt;
+        outPath += "." + outExt;
     }
 
-    const QString outExt = QFileInfo(outPath).suffix().toLower();
     const bool isViewingSingleLayer = !activeLayerImage_.isNull();
     const QImage staticImg = isViewingSingleLayer
                                  ? activeLayerImage_
                                  : ImageLoader::applyEdits(rawImage_, currentRecord_.edits);
+
+    if (outExt == QLatin1String("ico")) {
+        IcoExportDialog dlg(staticImg, this);
+        if (dlg.exec() != QDialog::Accepted) return;
+        const QList<int> chosenSizes = dlg.selectedSizes();
+        const QString svgPath = (!isViewingSingleLayer && currentIsSvg_) ? currentRecord_.filePath : QString();
+        const PhotoEdits* svgEdits = (!isViewingSingleLayer && currentIsSvg_) ? &currentRecord_.edits : nullptr;
+
+        QString err;
+        bool ok = false;
+        if (dlg.separateFilesPerSize() && chosenSizes.size() > 1) {
+            const QFileInfo outFi(outPath);
+            const QString base = outFi.absolutePath() + "/" + outFi.completeBaseName();
+            ok = true;
+            for (int sz : chosenSizes) {
+                const QString szPath = base + QString("_%1x%1.ico").arg(sz);
+                if (!ImageLoader::saveIcoImage(szPath, staticImg, {sz}, svgPath, svgEdits, &err)) {
+                    ok = false;
+                    break;
+                }
+            }
+        } else {
+            ok = ImageLoader::saveIcoImage(outPath, staticImg, chosenSizes, svgPath, svgEdits, &err);
+        }
+
+        if (!ok) {
+            QMessageBox::warning(this,
+                                 trUi(QStringLiteral("Ошибка экспорта"), QStringLiteral("Export error")),
+                                 err.isEmpty() ? trUi(QStringLiteral("Не удалось сохранить ICO."), QStringLiteral("Failed to save ICO.")) : err);
+        } else {
+            const QString currentDir = QFileInfo(currentRecord_.filePath).absolutePath();
+            if (QFileInfo(outPath).absolutePath() == currentDir) {
+                loadSiblingList(currentRecord_.filePath);
+                populateMiniFilmstrip();
+                if (filmstrip_ && currentIndex_ >= 0 && currentIndex_ < filmstrip_->count()) {
+                    const QSignalBlocker b(filmstrip_);
+                    filmstrip_->setCurrentRow(currentIndex_);
+                    filmstrip_->scrollToItem(filmstrip_->item(currentIndex_));
+                }
+            }
+        }
+        return;
+    }
 
     if (outExt == QLatin1String("gif") && currentIsAnimated_ && !isViewingSingleLayer) {
         auto* dlg = new QProgressDialog(
@@ -1336,7 +1569,19 @@ void QuickViewerWindow::updateRenderedImage(bool resetView) {
     }
     if (rawImage_.isNull()) return;
     const QImage edited = ImageLoader::applyEdits(rawImage_, currentRecord_.edits);
-    canvas_->setImage(edited, resetView);
+    const PhotoEdits& ed = currentRecord_.edits;
+    const bool pureVectorRotationOrDefault = currentIsSvg_ &&
+        (!ed.cropEnabled || !ed.hasCrop()) &&
+        (!ed.basicEnabled || !ed.hasBasicLayerAdjustments()) &&
+        (!ed.lightColorEnabled || !ed.hasLightColorAdjustments()) &&
+        ed.overlayText.trimmed().isEmpty() &&
+        ed.effectLayers.isEmpty();
+
+    if (pureVectorRotationOrDefault) {
+        canvas_->setVectorSvg(currentRecord_.filePath, edited, ed.rotationDeg, resetView);
+    } else {
+        canvas_->setImage(edited, resetView);
+    }
     updateMetaAndZoomDisplay();
 }
 
@@ -1344,6 +1589,7 @@ void QuickViewerWindow::updateMetaAndZoomDisplay() {
     const QString displayName = currentRecord_.fileName.isEmpty()
                                     ? QFileInfo(currentRecord_.filePath).fileName()
                                     : currentRecord_.fileName;
+
     if (!currentError_.isEmpty() || rawImage_.isNull()) {
         metaLabel_->setText(QString("%1  ·  Ошибка загрузки  ·  %2 / %3")
                                 .arg(displayName)
@@ -1353,6 +1599,20 @@ void QuickViewerWindow::updateMetaAndZoomDisplay() {
     }
 
     const int pct = std::max(1, qRound(canvas_->effectiveScale() * 100.0));
+    QString tag;
+    if (currentIsPsd_) {
+        tag = QStringLiteral("  ·  PSD");
+    } else if (currentIsSvg_) {
+        tag = QStringLiteral("  ·  SVG");
+    } else if (!currentMeta_.icoSizes.isEmpty()) {
+        if (currentMeta_.icoSizes.size() > 1) {
+            QStringList szLabels;
+            for (int sz : currentMeta_.icoSizes) szLabels.append(QString::number(sz));
+            tag = QString("  ·  ICO [%1]").arg(szLabels.join(", "));
+        } else {
+            tag = QStringLiteral("  ·  ICO");
+        }
+    }
     metaLabel_->setText(QString("%1  (%2 × %3)  ·  %4%  ·  %5 / %6%7")
                             .arg(displayName)
                             .arg(rawImage_.width())
@@ -1360,7 +1620,60 @@ void QuickViewerWindow::updateMetaAndZoomDisplay() {
                             .arg(pct)
                             .arg(currentIndex_ + 1)
                             .arg(siblingFiles_.size())
-                            .arg(currentIsPsd_ ? "  ·  PSD" : ""));
+                            .arg(tag));
+}
+
+void QuickViewerWindow::copyCurrentPhoto() {
+    if (currentRecord_.filePath.isEmpty() && rawImage_.isNull()) return;
+    QImage outImg;
+    if (!activeLayerImage_.isNull()) {
+        outImg = activeLayerImage_;
+    } else if (!rawImage_.isNull()) {
+        outImg = currentRecord_.edits.isDefault()
+                     ? rawImage_
+                     : ImageLoader::applyEdits(rawImage_, currentRecord_.edits);
+    }
+    copyPhotoToClipboard(currentRecord_.filePath, outImg);
+    if (copyPhotoBtn_) {
+        copyPhotoBtn_->setText(trUi(QStringLiteral("Скопировано ✓"), QStringLiteral("Copied ✓")));
+        QTimer::singleShot(1400, copyPhotoBtn_, [this]() {
+            if (copyPhotoBtn_) {
+                copyPhotoBtn_->setText(trUi(QStringLiteral("Копировать"), QStringLiteral("Copy")));
+            }
+        });
+    }
+}
+
+void QuickViewerWindow::showCanvasContextMenu(const QPoint& pos) {
+    QMenu menu(this);
+    QAction* revealAct = menu.addAction(
+        makeViewerIcon(ViewerIconKind::Folder, QColor(0xC0, 0x84, 0xFC), 16),
+        trUi(QStringLiteral("Открыть папку с файлом"), QStringLiteral("Open Containing Folder")));
+    QAction* copyPhotoAct = menu.addAction(
+        makeViewerIcon(ViewerIconKind::Copy, QColor(0xC0, 0x84, 0xFC), 16),
+        trUi(QStringLiteral("Копировать (Ctrl+C)"), QStringLiteral("Copy (Ctrl+C)")));
+    menu.addSeparator();
+    QAction* openEdAct = menu.addAction(
+        makeViewerIcon(ViewerIconKind::Edit, QColor(0xA8, 0x55, 0xF7), 16),
+        trUi(QStringLiteral("Открыть в редакторе Lumina"), QStringLiteral("Open in Lumina Editor")));
+    QAction* starAct = menu.addAction(
+        makeViewerIcon(currentRecord_.starred ? ViewerIconKind::StarOutline : ViewerIconKind::StarFilled,
+                       currentRecord_.starred ? QColor(0x94, 0xA3, 0xB8) : QColor(0xFA, 0xCC, 0x15), 16),
+        currentRecord_.starred
+            ? trUi(QStringLiteral("Убрать из избранного (S)"), QStringLiteral("Remove from Favorites (S)"))
+            : trUi(QStringLiteral("В избранное (S)"), QStringLiteral("Add to Favorites (S)")));
+
+    QAction* chosen = menu.exec(canvas_->mapToGlobal(pos));
+    if (!chosen) return;
+    if (chosen == revealAct) {
+        revealFileInExplorer(currentRecord_.filePath);
+    } else if (chosen == copyPhotoAct) {
+        copyCurrentPhoto();
+    } else if (chosen == openEdAct) {
+        emit openInLibraryRequested(currentRecord_.filePath);
+    } else if (chosen == starAct) {
+        toggleStar();
+    }
 }
 
 void QuickViewerWindow::updateStarButton() {
@@ -1399,6 +1712,14 @@ void QuickViewerWindow::retranslateUi() {
     if (closeBtn_) closeBtn_->setToolTip(trUi(QStringLiteral("Закрыть (Esc)"), QStringLiteral("Close (Esc)")));
     if (psdHeader_) psdHeader_->setText(trUi(QStringLiteral("Слои PSD (клик для просмотра)"), QStringLiteral("PSD Layers (click to preview)")));
     if (exportLayerBtn_) exportLayerBtn_->setText(trUi(QStringLiteral("Экспортировать слой PNG"), QStringLiteral("Export PNG Layer")));
+    if (revealBtn_) {
+        revealBtn_->setText(trUi(QStringLiteral("Открыть папку"), QStringLiteral("Open Folder")));
+        revealBtn_->setToolTip(trUi(QStringLiteral("Открыть папку, где находится файл"), QStringLiteral("Open folder containing this file")));
+    }
+    if (copyPhotoBtn_) {
+        copyPhotoBtn_->setText(trUi(QStringLiteral("Копировать"), QStringLiteral("Copy")));
+        copyPhotoBtn_->setToolTip(trUi(QStringLiteral("Копировать изображение в буфер обмена (Ctrl+C)"), QStringLiteral("Copy image to clipboard (Ctrl+C)")));
+    }
     if (auto* zi = findChild<QPushButton*>(QStringLiteral("zoomInBtn"))) zi->setToolTip(trUi(QStringLiteral("Увеличить (+ / ↑)"), QStringLiteral("Zoom in (+ / ↑)")));
     if (auto* zo = findChild<QPushButton*>(QStringLiteral("zoomOutBtn"))) zo->setToolTip(trUi(QStringLiteral("Уменьшить (− / ↓)"), QStringLiteral("Zoom out (− / ↓)")));
     if (fitBtn_) {
@@ -1446,6 +1767,11 @@ void QuickViewerWindow::rotateImage(int deltaDeg) {
 }
 
 void QuickViewerWindow::keyPressEvent(QKeyEvent* event) {
+    if (event->matches(QKeySequence::Copy) || ((event->modifiers() & Qt::ControlModifier) && event->key() == Qt::Key_C)) {
+        copyCurrentPhoto();
+        event->accept();
+        return;
+    }
     if (event->key() == Qt::Key_Escape) {
         close();
     } else if (event->key() == Qt::Key_Right && !siblingFiles_.isEmpty()) {

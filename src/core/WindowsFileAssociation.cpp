@@ -1,10 +1,14 @@
 #include "WindowsFileAssociation.h"
 
 #include <QCoreApplication>
+#include <QDesktopServices>
 #include <QDir>
+#include <QFileInfo>
+#include <QUrl>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <cstdint>
@@ -185,6 +189,40 @@ bool WindowsFileAssociation::openWindowsDefaultAppsSettings() {
 #else
     return false;
 #endif
+}
+
+void revealFileInExplorer(const QString& filePath) {
+    if (filePath.isEmpty()) return;
+    const QFileInfo fi(filePath);
+    const QString absFile = QDir::toNativeSeparators(fi.absoluteFilePath());
+    const QString absDir = QDir::toNativeSeparators(fi.absolutePath());
+#ifdef _WIN32
+    const HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool didInit = SUCCEEDED(hrInit);
+    bool opened = false;
+    if (QFileInfo::exists(absFile)) {
+        const std::wstring wFile = absFile.toStdWString();
+        PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(wFile.c_str());
+        if (pidl) {
+            const HRESULT hr = SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+            ILFree(pidl);
+            opened = SUCCEEDED(hr);
+        }
+    }
+    if (!opened && QFileInfo::exists(absDir)) {
+        const std::wstring wDir = absDir.toStdWString();
+        const std::intptr_t res = reinterpret_cast<std::intptr_t>(
+            ShellExecuteW(nullptr, L"open", wDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+        opened = (res > 32);
+    }
+    if (didInit) {
+        CoUninitialize();
+    }
+    if (opened) return;
+#endif
+    if (QFileInfo::exists(absDir)) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(absDir));
+    }
 }
 
 } // namespace lumina

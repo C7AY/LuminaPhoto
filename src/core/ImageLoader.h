@@ -67,6 +67,14 @@ public:
                                 const QImage& fallbackImage = QImage(),
                                 const std::function<bool(int frameIndex, int totalFrames)>& progressCb = nullptr,
                                 QString* errorOut = nullptr);
+
+    // Writes a standard Windows .ico container embedding all selected square icon sizes (16..256 px) with full alpha channel.
+    static bool saveIcoImage(const QString& destFilePath,
+                             const QImage& image,
+                             const QList<int>& iconSizes,
+                             const QString& svgSourcePath = QString(),
+                             const PhotoEdits* svgEdits = nullptr,
+                             QString* errorOut = nullptr);
 };
 
 } // namespace lumina

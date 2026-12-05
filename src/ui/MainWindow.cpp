@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 #include "AlbumIcons.h"
 #include "FileAssociationsDialog.h"
+#include "IcoExportDialog.h"
 #include "SettingsDialog.h"
 #include "SmoothUi.h"
 #include "../core/AppSettings.h"
@@ -12,10 +13,13 @@
 #include <QColorDialog>
 #include <QDateTime>
 #include <QDesktopServices>
+#include <QDialog>
 #include <QDir>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFutureWatcher>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QImageWriter>
 #include <QInputDialog>
@@ -28,19 +32,23 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
+#include <QPixmapCache>
 #include <QPointer>
 #include <QPolygonF>
 #include <QProgressDialog>
+#include <QResizeEvent>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSettings>
 #include <QShortcut>
+#include <QShowEvent>
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QStyle>
 #include <QStyleOptionSlider>
 #include <QTabBar>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -63,7 +71,12 @@ bool layerListsEqual(const QList<EffectLayer>& a, const QList<EffectLayer>& b) {
             a[i].enabled != b[i].enabled || a[i].text != b[i].text ||
             !qFuzzyCompare(1.0 + a[i].posX, 1.0 + b[i].posX) ||
             !qFuzzyCompare(1.0 + a[i].posY, 1.0 + b[i].posY) ||
-            a[i].textSize != b[i].textSize || a[i].textColor != b[i].textColor) {
+            a[i].textSize != b[i].textSize || a[i].textColor != b[i].textColor ||
+            a[i].regionEnabled != b[i].regionEnabled ||
+            !qFuzzyCompare(1.0 + a[i].regionL, 1.0 + b[i].regionL) ||
+            !qFuzzyCompare(1.0 + a[i].regionT, 1.0 + b[i].regionT) ||
+            !qFuzzyCompare(1.0 + a[i].regionR, 1.0 + b[i].regionR) ||
+            !qFuzzyCompare(1.0 + a[i].regionB, 1.0 + b[i].regionB)) {
             return false;
         }
     }
@@ -122,11 +135,24 @@ QIcon makeUnifiedStarIcon(bool filled, int size = 18) {
     return QIcon(pm);
 }
 
+QIcon makeSidebarStarIcon() {
+    QPixmap pm(56, 44);
+    pm.setDevicePixelRatio(2.0);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    drawUnifiedStarPolygon(p, QPointF(14.0, 11.2), 7.6,
+                           true, QColor(0xF5, 0x9E, 0x0B), QColor(0xFA, 0xCC, 0x15));
+    return QIcon(pm);
+}
+
 enum class UiIconKind {
     BackArrow,
     ChevronLeft,
     ChevronRight,
     Undo,
+    Redo,
+    Crop,
     RotateLeft,
     RotateRight,
     Folder,
@@ -135,7 +161,9 @@ enum class UiIconKind {
     Plus,
     Copy,
     Trash,
-    Settings
+    Settings,
+    Edit,
+    Merge
 };
 
 QIcon makeUiIcon(UiIconKind kind, const QColor& color, int size = 18) {
@@ -181,6 +209,22 @@ QIcon makeUiIcon(UiIconKind kind, const QColor& color, int size = 18) {
             p.setPen(Qt::NoPen);
             p.setBrush(color);
             p.drawPolygon(head);
+            break;
+        }
+        case UiIconKind::Redo: {
+            p.drawArc(QRectF(s * 0.20, s * 0.26, s * 0.58, s * 0.54), 45 * 16, 210 * 16);
+            QPolygonF head;
+            head << QPointF(s * 0.80, s * 0.46) << QPointF(s * 0.70, s * 0.20) << QPointF(s * 0.56, s * 0.40);
+            p.setPen(Qt::NoPen);
+            p.setBrush(color);
+            p.drawPolygon(head);
+            break;
+        }
+        case UiIconKind::Crop: {
+            p.drawLine(QPointF(s * 0.30, s * 0.14), QPointF(s * 0.30, s * 0.70));
+            p.drawLine(QPointF(s * 0.30, s * 0.70), QPointF(s * 0.86, s * 0.70));
+            p.drawLine(QPointF(s * 0.14, s * 0.30), QPointF(s * 0.70, s * 0.30));
+            p.drawLine(QPointF(s * 0.70, s * 0.30), QPointF(s * 0.70, s * 0.86));
             break;
         }
         case UiIconKind::RotateLeft: {
@@ -230,8 +274,40 @@ QIcon makeUiIcon(UiIconKind kind, const QColor& color, int size = 18) {
             break;
         }
         case UiIconKind::Copy: {
-            p.drawRoundedRect(QRectF(s * 0.34, s * 0.34, s * 0.48, s * 0.48), 1.5, 1.5);
-            p.drawRoundedRect(QRectF(s * 0.18, s * 0.18, s * 0.48, s * 0.48), 1.5, 1.5);
+            p.drawRoundedRect(QRectF(s * 0.34, s * 0.28, s * 0.48, s * 0.56), 2.0, 2.0);
+            QPainterPath back;
+            back.moveTo(s * 0.22, s * 0.62);
+            back.lineTo(s * 0.18, s * 0.62);
+            back.lineTo(s * 0.18, s * 0.16);
+            back.lineTo(s * 0.64, s * 0.16);
+            back.lineTo(s * 0.64, s * 0.20);
+            p.drawPath(back);
+            p.drawLine(QPointF(s * 0.45, s * 0.48), QPointF(s * 0.71, s * 0.48));
+            p.drawLine(QPointF(s * 0.45, s * 0.64), QPointF(s * 0.66, s * 0.64));
+            break;
+        }
+        case UiIconKind::Edit: {
+            QPainterPath penBody;
+            penBody.moveTo(s * 0.22, s * 0.78);
+            penBody.lineTo(s * 0.26, s * 0.60);
+            penBody.lineTo(s * 0.68, s * 0.18);
+            penBody.lineTo(s * 0.82, s * 0.32);
+            penBody.lineTo(s * 0.40, s * 0.74);
+            penBody.closeSubpath();
+            p.drawPath(penBody);
+            p.drawLine(QPointF(s * 0.58, s * 0.28), QPointF(s * 0.72, s * 0.42));
+            break;
+        }
+        case UiIconKind::Merge: {
+            p.drawEllipse(QPointF(s * 0.26, s * 0.28), s * 0.08, s * 0.08);
+            p.drawEllipse(QPointF(s * 0.26, s * 0.72), s * 0.08, s * 0.08);
+            p.drawEllipse(QPointF(s * 0.76, s * 0.50), s * 0.08, s * 0.08);
+            QPainterPath paths;
+            paths.moveTo(s * 0.34, s * 0.28);
+            paths.cubicTo(s * 0.52, s * 0.28, s * 0.52, s * 0.50, s * 0.68, s * 0.50);
+            paths.moveTo(s * 0.34, s * 0.72);
+            paths.cubicTo(s * 0.52, s * 0.72, s * 0.52, s * 0.50, s * 0.68, s * 0.50);
+            p.drawPath(paths);
             break;
         }
         case UiIconKind::Trash: {
@@ -271,10 +347,11 @@ QIcon makeUiIcon(UiIconKind kind, const QColor& color, int size = 18) {
     return QIcon(pm);
 }
 
-QIcon makeSidebarThumbIcon(const QImage& img,
+QIcon makeSidebarThumbIcon(const QPixmap& thumb,
                              const QColor& fallbackColor,
                              UiIconKind fallbackKind,
-                             const QString& albumIconKey = QString()) {
+                             const QString& albumIconKey = QString(),
+                             const QString& albumIconColor = QString()) {
     QPixmap pm(56, 44);
     pm.setDevicePixelRatio(2.0);
     pm.fill(Qt::transparent);
@@ -282,38 +359,115 @@ QIcon makeSidebarThumbIcon(const QImage& img,
     p.setRenderHint(QPainter::Antialiasing, true);
     p.setRenderHint(QPainter::SmoothPixmapTransform, true);
 
-    if (!img.isNull()) {
-        const QImage scaled = img.scaled(52, 42, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
-        const QImage crop = scaled.copy(
+    // Custom album icon or emoji completely replaces the thumbnail in clean frameless Favorite-star style
+    if (!albumIconKey.isEmpty()) {
+        QColor fillCol, strokeCol;
+        resolveAlbumIconColors(albumIconColor, fillCol, strokeCol);
+        drawAlbumPresetIcon(p, QRectF(4.0, 1.0, 20.0, 20.0), albumIconKey,
+                            strokeCol, fillCol, false);
+        return QIcon(pm);
+    }
+
+    const QRectF thumbBox(1.0, 1.0, 26.0, 20.0);
+    if (!thumb.isNull()) {
+        const QPixmap scaled = thumb.scaled(52, 40, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+        const QPixmap crop = scaled.copy(
             std::max(0, (scaled.width() - 52) / 2),
-            std::max(0, (scaled.height() - 42) / 2),
+            std::max(0, (scaled.height() - 40) / 2),
             std::min(52, scaled.width()),
-            std::min(42, scaled.height()));
-        const QRectF thumbBox(0.5, 0.5, 25.0, 20.5);
+            std::min(40, scaled.height()));
         QPainterPath clip;
         clip.addRoundedRect(thumbBox, 4.0, 4.0);
         p.setClipPath(clip);
-        p.drawImage(thumbBox, crop);
+        p.drawPixmap(thumbBox, crop, QRectF(0.0, 0.0, crop.width(), crop.height()));
         p.setClipping(false);
         p.setPen(QPen(QColor(0xCB, 0xD5, 0xE1), 1.0));
         p.drawRoundedRect(thumbBox, 4.0, 4.0);
-
-        if (!albumIconKey.isEmpty()) {
-            drawAlbumPresetIcon(p, QRectF(14.0, 8.0, 13.5, 13.5), albumIconKey,
-                                QColor(0x7E, 0x22, 0xCE), QColor(0xC0, 0x84, 0xFC), true);
-        }
         return QIcon(pm);
     }
 
     p.setPen(Qt::NoPen);
-    p.setBrush(QColor(fallbackColor.red(), fallbackColor.green(), fallbackColor.blue(), 26));
-    p.drawRoundedRect(QRectF(1.0, 0.5, 26.0, 21.0), 4.0, 4.0);
-    if (!albumIconKey.isEmpty()) {
-        drawAlbumPresetIcon(p, QRectF(5.5, 2.5, 17.0, 17.0), albumIconKey);
-    } else {
-        const QIcon vec = makeUiIcon(fallbackKind, fallbackColor, 16);
-        vec.paint(&p, QRect(6, 3, 16, 16));
+    p.setBrush(QColor(fallbackColor.red(), fallbackColor.green(), fallbackColor.blue(), 28));
+    p.drawRoundedRect(thumbBox, 4.0, 4.0);
+    const QIcon vec = makeUiIcon(fallbackKind, fallbackColor, 16);
+    vec.paint(&p, QRect(6, 3, 16, 16));
+    return QIcon(pm);
+}
+
+QIcon makeSidebarFaceIcon(const QByteArray& pngBytes) {
+    QPixmap pm(56, 44);
+    pm.setDevicePixelRatio(2.0);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+    const QRectF circle(4.0, 1.0, 20.0, 20.0);
+    QImage faceImg;
+    if (!pngBytes.isEmpty()) {
+        faceImg.loadFromData(pngBytes, "PNG");
     }
+    if (!faceImg.isNull()) {
+        QPainterPath clip;
+        clip.addEllipse(circle);
+        p.setClipPath(clip);
+        p.drawImage(circle, faceImg);
+        p.setClipping(false);
+        p.setPen(QPen(QColor(0xA8, 0x55, 0xF7, 175), 1.2));
+        p.setBrush(Qt::NoBrush);
+        p.drawEllipse(circle);
+    } else {
+        drawAlbumPresetIcon(p, circle, QStringLiteral("person"),
+                            QColor(0x7E, 0x22, 0xCE), QColor(0xC0, 0x84, 0xFC), false);
+    }
+    return QIcon(pm);
+}
+
+QIcon makePickerFaceIcon(const QByteArray& pngBytes, int logicalSize = 68) {
+    const int dpr = 2;
+    QPixmap pm(logicalSize * dpr, logicalSize * dpr);
+    pm.setDevicePixelRatio(dpr);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+    const QRectF rect(2.0, 2.0, logicalSize - 4.0, logicalSize - 4.0);
+    QImage faceImg;
+    if (!pngBytes.isEmpty()) {
+        faceImg.loadFromData(pngBytes, "PNG");
+    }
+    if (!faceImg.isNull()) {
+        QPainterPath clip;
+        clip.addRoundedRect(rect, 12.0, 12.0);
+        p.setClipPath(clip);
+        const QSizeF imgSz = faceImg.size();
+        const double sx = rect.width() / std::max(1.0, imgSz.width());
+        const double sy = rect.height() / std::max(1.0, imgSz.height());
+        const double sc = std::max(sx, sy);
+        const QRectF drawRect(rect.center().x() - imgSz.width() * sc * 0.5,
+                              rect.center().y() - imgSz.height() * sc * 0.5,
+                              imgSz.width() * sc,
+                              imgSz.height() * sc);
+        p.drawImage(drawRect, faceImg);
+        p.setClipping(false);
+        p.setPen(QPen(QColor(0xA8, 0x55, 0xF7, 190), 1.5));
+        p.setBrush(Qt::NoBrush);
+        p.drawRoundedRect(rect, 12.0, 12.0);
+    } else {
+        drawAlbumPresetIcon(p, rect, QStringLiteral("person"),
+                            QColor(0x7E, 0x22, 0xCE), QColor(0xC0, 0x84, 0xFC), false);
+    }
+    return QIcon(pm);
+}
+
+QIcon makeSidebarPeopleAllIcon() {
+    QPixmap pm(56, 44);
+    pm.setDevicePixelRatio(2.0);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    drawAlbumPresetIcon(p, QRectF(4.0, 1.0, 20.0, 20.0), QStringLiteral("person"),
+                        QColor(0x7E, 0x22, 0xCE), QColor(0xC0, 0x84, 0xFC), false);
     return QIcon(pm);
 }
 
@@ -340,7 +494,11 @@ QString effectParam2Label(EffectPreset preset) {
 } // namespace
 
 // ==================== PHOTO CARD DELEGATE & INTERACTIVE GRID ====================
-PhotoCardDelegate::PhotoCardDelegate(QObject* parent) : QStyledItemDelegate(parent) {}
+PhotoCardDelegate::PhotoCardDelegate(QObject* parent)
+    : QStyledItemDelegate(parent),
+      psdFont_(QStringLiteral("Segoe UI"), 7, QFont::Bold),
+      cardFontNormal_(QStringLiteral("Segoe UI"), 9, QFont::Normal),
+      cardFontSelected_(QStringLiteral("Segoe UI"), 9, QFont::DemiBold) {}
 
 QRect PhotoCardDelegate::cardRect(const QRect& itemRect) {
     return itemRect.adjusted(5, 5, -5, -5);
@@ -364,7 +522,11 @@ QRect PhotoCardDelegate::starButtonRect(const QRect& itemRect) {
 }
 
 QSize PhotoCardDelegate::sizeHint(const QStyleOptionViewItem& option, const QModelIndex&) const {
-    if (const auto* view = qobject_cast<const QAbstractItemView*>(option.widget)) {
+    if (const auto* view = qobject_cast<const QListView*>(option.widget)) {
+        const QSize gs = view->gridSize();
+        if (gs.isValid() && !gs.isEmpty()) {
+            return gs;
+        }
         const QSize ic = view->iconSize();
         if (ic.isValid() && !ic.isEmpty()) {
             return QSize(ic.width() + 22, ic.height() + 44);
@@ -375,8 +537,8 @@ QSize PhotoCardDelegate::sizeHint(const QStyleOptionViewItem& option, const QMod
 
 void PhotoCardDelegate::paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const {
     painter->save();
-    painter->setRenderHint(QPainter::Antialiasing, true);
-    painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter->setRenderHint(QPainter::Antialiasing, false);
+    painter->setRenderHint(QPainter::SmoothPixmapTransform, false);
 
     const bool dark = AppSettings::instance().effectiveDarkTheme();
 
@@ -387,6 +549,7 @@ void PhotoCardDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opt
     const bool selected = option.state & QStyle::State_Selected;
     const bool hovered = option.state & QStyle::State_MouseOver;
 
+    painter->setRenderHint(QPainter::Antialiasing, true);
     if (selected) {
         painter->setPen(QPen(QColor(0xA8, 0x55, 0xF7), 1.8));
         painter->setBrush(dark ? QColor(0x2E, 0x1B, 0x4E) : QColor(0xF3, 0xE8, 0xFF));
@@ -402,35 +565,52 @@ void PhotoCardDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opt
     }
 
     const QRect thumbR = thumbRect(option.rect);
+    painter->setPen(Qt::NoPen);
+    painter->setBrush(dark ? QColor(0x22, 0x25, 0x31) : QColor(0xE2, 0xE8, 0xF0));
+    painter->drawRoundedRect(thumbR, 7, 7);
 
-    QPainterPath clip;
-    clip.addRoundedRect(QRectF(thumbR), 7.0, 7.0);
-    painter->save();
-    painter->setClipPath(clip);
-    painter->fillRect(thumbR, dark ? QColor(0x22, 0x25, 0x31) : QColor(0xE2, 0xE8, 0xF0));
+    const auto* grid = qobject_cast<const PhotoGridWidget*>(option.widget);
+    const QString fp = index.data(Qt::UserRole).toString();
+    QRect dst;
+    QPixmap readyPm = grid ? grid->preparedThumbnailForCard(fp, thumbR, dst) : QPixmap();
 
-    QPixmap pm = index.data(ThumbPixmapRole).value<QPixmap>();
-    if (pm.isNull()) {
-        const QIcon icon = index.data(Qt::DecorationRole).value<QIcon>();
-        if (!icon.isNull()) {
-            pm = icon.pixmap(thumbR.size());
+    if (!readyPm.isNull()) {
+        // Exact 1:1 pre-scaled & pre-rounded device-pixel blit (zero ClipPath, zero CPU rescale)
+        painter->setRenderHint(QPainter::Antialiasing, false);
+        painter->setRenderHint(QPainter::SmoothPixmapTransform, false);
+        painter->drawPixmap(dst.topLeft(), readyPm);
+        painter->setRenderHint(QPainter::Antialiasing, true);
+    } else {
+        QPixmap pm = grid ? grid->thumbnailForPath(fp) : QPixmap();
+        if (pm.isNull()) {
+            pm = index.data(ThumbPixmapRole).value<QPixmap>();
+        }
+        if (pm.isNull()) {
+            const QIcon icon = index.data(Qt::DecorationRole).value<QIcon>();
+            if (!icon.isNull()) {
+                pm = icon.pixmap(thumbR.size());
+            }
+        }
+        if (!pm.isNull()) {
+            QPainterPath clip;
+            clip.addRoundedRect(QRectF(thumbR), 7.0, 7.0);
+            painter->save();
+            painter->setClipPath(clip);
+            painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
+            const QSize fitSz = pm.size().scaled(thumbR.size(), Qt::KeepAspectRatio);
+            const QRect fallbackDst(thumbR.left() + (thumbR.width() - fitSz.width()) / 2,
+                                    thumbR.top() + (thumbR.height() - fitSz.height()) / 2,
+                                    fitSz.width(), fitSz.height());
+            painter->drawPixmap(fallbackDst, pm);
+            painter->restore();
         }
     }
-    if (!pm.isNull()) {
-        const QSize fitSz = pm.size().scaled(thumbR.size(), Qt::KeepAspectRatio);
-        const QRect dst(thumbR.left() + (thumbR.width() - fitSz.width()) / 2,
-                        thumbR.top() + (thumbR.height() - fitSz.height()) / 2,
-                        fitSz.width(), fitSz.height());
-        painter->drawPixmap(dst, pm);
-    }
-    painter->restore();
 
     painter->setPen(QPen(dark ? QColor(0x33, 0x38, 0x48) : QColor(0xD4, 0xD4, 0xD8), 1.0));
     painter->setBrush(Qt::NoBrush);
     painter->drawRoundedRect(thumbR, 7, 7);
 
     // Top-left '+' Add to Album circular button (exact centered vector coordinates)
-    const auto* grid = qobject_cast<const PhotoGridWidget*>(option.widget);
     const bool isHoveredRow = grid && (grid->hoveredRow() == index.row());
     const int hoverBtn = isHoveredRow ? grid->hoveredBtn() : 0;
 
@@ -463,7 +643,7 @@ void PhotoCardDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opt
         painter->setBrush(QColor(168, 85, 247, 230));
         painter->drawRoundedRect(psdR, 4, 4);
         painter->setPen(Qt::white);
-        painter->setFont(QFont(QStringLiteral("Segoe UI"), 7, QFont::Bold));
+        painter->setFont(psdFont_);
         painter->drawText(psdR, Qt::AlignCenter, QStringLiteral("PSD"));
     }
 
@@ -472,9 +652,114 @@ void PhotoCardDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opt
     const QColor textNormal = dark ? QColor(0xE2, 0xE8, 0xF0) : QColor(0x1F, 0x29, 0x37);
     const QColor textSel = dark ? QColor(0xE9, 0xD5, 0xFF) : QColor(0x6B, 0x21, 0xA8);
     painter->setPen(selected ? textSel : textNormal);
-    painter->setFont(QFont(QStringLiteral("Segoe UI"), 9, selected ? QFont::DemiBold : QFont::Normal));
+    painter->setFont(selected ? cardFontSelected_ : cardFontNormal_);
     const QString elided = painter->fontMetrics().elidedText(index.data(Qt::DisplayRole).toString(), Qt::ElideRight, textR.width());
     painter->drawText(textR, Qt::AlignHCenter | Qt::AlignTop, elided);
+
+    painter->restore();
+}
+
+SidebarItemDelegate::SidebarItemDelegate(QObject* parent) : QStyledItemDelegate(parent) {}
+
+QSize SidebarItemDelegate::sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const {
+    const QString kind = index.data(Qt::UserRole).toString();
+    const auto* w = qobject_cast<const QListWidget*>(option.widget);
+    const bool compact = w && (w->width() <= 115);
+    const int baseW = (w && w->viewport()) ? std::max(56, w->viewport()->width()) : 220;
+    if (kind == QLatin1String("section")) {
+        return QSize(baseW, compact ? 22 : 28);
+    }
+    return QSize(baseW, 34);
+}
+
+void SidebarItemDelegate::paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const {
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, true);
+    painter->setRenderHint(QPainter::TextAntialiasing, true);
+    painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+    const bool dark = AppSettings::instance().effectiveDarkTheme();
+    const QColor panelBg = dark ? QColor(0x18, 0x1A, 0x22) : QColor(0xFF, 0xFF, 0xFF);
+    painter->fillRect(option.rect, panelBg);
+
+    const auto* w = qobject_cast<const QWidget*>(option.widget);
+    const bool compact = w && (w->width() <= 115);
+    const QString kind = index.data(Qt::UserRole).toString();
+    const QString fullText = index.data(Qt::UserRole + 3).toString();
+
+    if (kind == QLatin1String("section")) {
+        const QColor mutedCol = dark ? QColor(0x94, 0xA3, 0xB8) : QColor(0x64, 0x74, 0x8B);
+        if (compact) {
+            const int midY = option.rect.center().y();
+            const QColor lineCol = dark ? QColor(255, 255, 255, 34) : QColor(203, 213, 225, 190);
+            const QString arrow = fullText.trimmed().startsWith(QStringLiteral("▸"))
+                                      ? QStringLiteral("▸")
+                                      : QStringLiteral("▾");
+            const QRect badgeR(option.rect.center().x() - 10, midY - 6, 20, 12);
+            painter->setPen(QPen(lineCol, 1.0));
+            painter->drawLine(option.rect.left() + 6, midY, badgeR.left() - 3, midY);
+            painter->drawLine(badgeR.right() + 3, midY, option.rect.right() - 6, midY);
+
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(dark ? QColor(255, 255, 255, 20) : QColor(241, 245, 249));
+            painter->drawRoundedRect(badgeR, 5, 5);
+
+            painter->setPen(mutedCol);
+            QFont f(QStringLiteral("Segoe UI"), 8, QFont::Bold);
+            painter->setFont(f);
+            painter->drawText(badgeR, Qt::AlignCenter, arrow);
+        } else {
+            QFont f = option.font;
+            f.setPointSize(8);
+            f.setBold(true);
+            painter->setFont(f);
+            painter->setPen(mutedCol);
+            const QRect txtR = option.rect.adjusted(8, 2, -6, 0);
+            const QString elided = painter->fontMetrics().elidedText(fullText, Qt::ElideRight, txtR.width());
+            painter->drawText(txtR, Qt::AlignLeft | Qt::AlignVCenter, elided);
+        }
+        painter->restore();
+        return;
+    }
+
+    const bool selected = option.state & QStyle::State_Selected;
+    const bool hovered = option.state & QStyle::State_MouseOver;
+    const QRectF pillR = QRectF(option.rect).adjusted(2.0, 1.5, -2.0, -1.5);
+
+    if (selected) {
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(dark ? QColor(0x2E, 0x1B, 0x4E) : QColor(0xF3, 0xE8, 0xFF));
+        painter->drawRoundedRect(pillR, 8.0, 8.0);
+    } else if (hovered) {
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(dark ? QColor(0x22, 0x26, 0x33) : QColor(0xFA, 0xF5, 0xFF));
+        painter->drawRoundedRect(pillR, 8.0, 8.0);
+    }
+
+    const int iconW = 28;
+    const int iconH = 22;
+    const int iconX = compact ? (option.rect.center().x() - iconW / 2) : (option.rect.left() + 8);
+    const int iconY = option.rect.center().y() - iconH / 2;
+    const QRect icRect(iconX, iconY, iconW, iconH);
+
+    const QIcon ic = index.data(Qt::DecorationRole).value<QIcon>();
+    if (!ic.isNull()) {
+        ic.paint(painter, icRect, Qt::AlignCenter);
+    }
+
+    if (!compact && !fullText.isEmpty()) {
+        QFont f = option.font;
+        f.setPointSize(9);
+        f.setWeight(selected ? QFont::DemiBold : QFont::Normal);
+        painter->setFont(f);
+        painter->setPen(selected ? (dark ? QColor(0xE9, 0xD5, 0xFF) : QColor(0x7E, 0x22, 0xCE))
+                                 : (dark ? QColor(0xE2, 0xE8, 0xF0) : QColor(0x1E, 0x29, 0x3B)));
+        const QRect txtR(icRect.right() + 9, option.rect.top(),
+                         std::max(10, option.rect.right() - icRect.right() - 14),
+                         option.rect.height());
+        const QString elided = painter->fontMetrics().elidedText(fullText, Qt::ElideRight, txtR.width());
+        painter->drawText(txtR, Qt::AlignLeft | Qt::AlignVCenter, elided);
+    }
 
     painter->restore();
 }
@@ -485,9 +770,223 @@ PhotoGridWidget::PhotoGridWidget(QWidget* parent) : QListWidget(parent) {
     setDragEnabled(false);
     setUniformItemSizes(true);
     setSpacing(0);
-    setLayoutMode(QListView::Batched);
-    setBatchSize(48);
+    setViewportMargins(12, 12, 12, 12);
+    setLayoutMode(QListView::SinglePass);
+    setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    readyThumbCache_.setMaxCost(12 * 1024 * 1024);
+    if (verticalScrollBar()) {
+        verticalScrollBar()->setSingleStep(18);
+        connect(verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int val) {
+            if (!smoothScrollActive_ || (verticalScrollBar() && verticalScrollBar()->isSliderDown())) {
+                smoothScrollCur_ = static_cast<double>(val);
+                smoothScrollTarget_ = static_cast<double>(val);
+                if (smoothScrollTimer_ && smoothScrollTimer_->isActive()) {
+                    smoothScrollTimer_->stop();
+                }
+            }
+        });
+    }
+    smoothScrollTimer_ = new QTimer(this);
+    smoothScrollTimer_->setTimerType(Qt::PreciseTimer);
+    smoothScrollTimer_->setInterval(8);
+    connect(smoothScrollTimer_, &QTimer::timeout, this, &PhotoGridWidget::stepSmoothScroll);
     setItemDelegate(new PhotoCardDelegate(this));
+}
+
+void PhotoGridWidget::setThumbnailProvider(ThumbProvider provider) {
+    thumbProvider_ = std::move(provider);
+}
+
+QPixmap PhotoGridWidget::thumbnailForPath(const QString& filePath) const {
+    return thumbProvider_ ? thumbProvider_(filePath) : QPixmap();
+}
+
+void PhotoGridWidget::invalidatePreparedThumbnail(const QString& filePath) {
+    if (!filePath.isEmpty()) {
+        readyThumbCache_.remove(filePath);
+    }
+}
+
+void PhotoGridWidget::clearPreparedThumbnails() {
+    readyThumbCache_.clear();
+}
+
+QPixmap PhotoGridWidget::preparedThumbnailForCard(const QString& filePath, const QRect& thumbR, QRect& dstRectOut) const {
+    if (filePath.isEmpty() || thumbR.width() < 2 || thumbR.height() < 2) return QPixmap();
+
+    const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+    if (readyCacheThumbSize_ != thumbR.size() || !qFuzzyCompare(readyCacheDpr_, dpr)) {
+        readyThumbCache_.clear();
+        readyCacheThumbSize_ = thumbR.size();
+        readyCacheDpr_ = dpr;
+    }
+
+    if (const QPixmap* cached = readyThumbCache_.object(filePath)) {
+        const qreal cachedDpr = std::max<qreal>(1.0, cached->devicePixelRatio());
+        const QSize fitSz(std::max(1, qRound(cached->width() / cachedDpr)),
+                          std::max(1, qRound(cached->height() / cachedDpr)));
+        dstRectOut = QRect(thumbR.left() + (thumbR.width() - fitSz.width()) / 2,
+                           thumbR.top() + (thumbR.height() - fitSz.height()) / 2,
+                           fitSz.width(), fitSz.height());
+        return *cached;
+    }
+
+    const QPixmap src = thumbnailForPath(filePath);
+    if (src.isNull()) return QPixmap();
+
+    const QSize fitSz = src.size().scaled(thumbR.size(), Qt::KeepAspectRatio);
+    if (fitSz.isEmpty()) return QPixmap();
+
+    dstRectOut = QRect(thumbR.left() + (thumbR.width() - fitSz.width()) / 2,
+                       thumbR.top() + (thumbR.height() - fitSz.height()) / 2,
+                       fitSz.width(), fitSz.height());
+    const QPoint relOffset = dstRectOut.topLeft() - thumbR.topLeft();
+
+    const QSize devSz(std::max(1, qRound(fitSz.width() * dpr)),
+                      std::max(1, qRound(fitSz.height() * dpr)));
+    QPixmap ready(devSz);
+    ready.setDevicePixelRatio(dpr);
+    ready.fill(Qt::transparent);
+    {
+        QPainter p(&ready);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        QPainterPath clip;
+        clip.addRoundedRect(QRectF(QPointF(-relOffset.x(), -relOffset.y()), QSizeF(thumbR.size())), 7.0, 7.0);
+        p.setClipPath(clip);
+        p.drawPixmap(QRect(QPoint(0, 0), fitSz), src);
+    }
+
+    const int costBytes = std::max(1, devSz.width() * devSz.height() * 4);
+    readyThumbCache_.insert(filePath, new QPixmap(ready), costBytes);
+    return ready;
+}
+
+void PhotoGridWidget::resetSmoothScroll() {
+    if (smoothScrollTimer_) smoothScrollTimer_->stop();
+    smoothScrollClock_.invalidate();
+    smoothScrollActive_ = false;
+    const int cur = verticalScrollBar() ? verticalScrollBar()->value() : 0;
+    smoothScrollCur_ = static_cast<double>(cur);
+    smoothScrollTarget_ = static_cast<double>(cur);
+}
+
+void PhotoGridWidget::stepSmoothScroll() {
+    QScrollBar* sb = verticalScrollBar();
+    if (!sb || sb->maximum() <= 0) {
+        if (smoothScrollTimer_) smoothScrollTimer_->stop();
+        return;
+    }
+    const double dt = smoothScrollClock_.isValid()
+                          ? std::clamp(smoothScrollClock_.restart() / 1000.0, 0.001, 0.05)
+                          : 0.008;
+    smoothScrollTarget_ = std::clamp(smoothScrollTarget_, 0.0, static_cast<double>(sb->maximum()));
+    const double diff = smoothScrollTarget_ - smoothScrollCur_;
+    if (std::abs(diff) < 0.45) {
+        smoothScrollCur_ = smoothScrollTarget_;
+        const int finalVal = qRound(smoothScrollCur_);
+        if (finalVal != sb->value()) {
+            smoothScrollActive_ = true;
+            sb->setValue(finalVal);
+            smoothScrollActive_ = false;
+        }
+        if (smoothScrollTimer_) smoothScrollTimer_->stop();
+        return;
+    }
+    const double alpha = 1.0 - std::exp(-dt * 18.0);
+    smoothScrollCur_ += diff * alpha;
+    const int nextVal = qRound(smoothScrollCur_);
+    if (nextVal != sb->value()) {
+        smoothScrollActive_ = true;
+        sb->setValue(nextVal);
+        smoothScrollActive_ = false;
+    }
+}
+
+void PhotoGridWidget::wheelEvent(QWheelEvent* event) {
+    if (event->modifiers() & Qt::ControlModifier) {
+        QListWidget::wheelEvent(event);
+        return;
+    }
+    QScrollBar* sb = verticalScrollBar();
+    if (!sb || sb->maximum() <= 0) {
+        QListWidget::wheelEvent(event);
+        return;
+    }
+
+    const QPoint px = event->pixelDelta();
+    if (!px.isNull() && px.y() != 0) {
+        if (smoothScrollTimer_ && smoothScrollTimer_->isActive()) {
+            smoothScrollTimer_->stop();
+        }
+        const int nextVal = std::clamp(sb->value() - px.y(), 0, sb->maximum());
+        if (nextVal != sb->value()) {
+            smoothScrollActive_ = true;
+            sb->setValue(nextVal);
+            smoothScrollActive_ = false;
+        }
+        smoothScrollCur_ = static_cast<double>(nextVal);
+        smoothScrollTarget_ = static_cast<double>(nextVal);
+        event->accept();
+        return;
+    }
+
+    const int degY = event->angleDelta().y();
+    if (degY != 0) {
+        if (!smoothScrollTimer_->isActive()) {
+            smoothScrollCur_ = static_cast<double>(sb->value());
+            smoothScrollTarget_ = smoothScrollCur_;
+            smoothScrollClock_.restart();
+        }
+        const double stepPx = -(static_cast<double>(degY) / 120.0) * 145.0;
+        smoothScrollTarget_ = std::clamp(smoothScrollTarget_ + stepPx, 0.0, static_cast<double>(sb->maximum()));
+        if (!smoothScrollTimer_->isActive()) {
+            smoothScrollTimer_->start();
+        }
+        event->accept();
+        return;
+    }
+    QListWidget::wheelEvent(event);
+}
+
+void PhotoGridWidget::syncGridGeometry(int thumbSize) {
+    lastThumbSize_ = std::max(96, thumbSize);
+    const int baseCellW = lastThumbSize_ + 22;
+    const int baseCellH = lastThumbSize_ * 3 / 4 + 44;
+    const int outerW = width();
+    int cellW = baseCellW;
+    if (outerW > 60) {
+        const int availW = std::max(baseCellW, outerW - 40);
+        const int cols = std::max(1, availW / baseCellW);
+        cellW = std::max(baseCellW, availW / cols);
+    }
+    if (outerW == lastLayoutW_ && cellW == lastCellW_ && baseCellH == lastCellH_) {
+        return;
+    }
+    lastLayoutW_ = outerW;
+    lastCellW_ = cellW;
+    lastCellH_ = baseCellH;
+    readyThumbCache_.clear();
+    setIconSize(QSize(std::max(96, cellW - 22), lastThumbSize_ * 3 / 4));
+    setGridSize(QSize(cellW, baseCellH));
+    doItemsLayout();
+    emit viewportLayoutChanged();
+}
+
+void PhotoGridWidget::resizeEvent(QResizeEvent* event) {
+    QListWidget::resizeEvent(event);
+    syncGridGeometry(lastThumbSize_);
+    emit viewportLayoutChanged();
+}
+
+void PhotoGridWidget::showEvent(QShowEvent* event) {
+    QListWidget::showEvent(event);
+    syncGridGeometry(lastThumbSize_);
+    QTimer::singleShot(0, this, [this]() {
+        syncGridGeometry(lastThumbSize_);
+        emit viewportLayoutChanged();
+    });
 }
 
 int PhotoGridWidget::hitCornerButton(const QPoint& pos, QModelIndex* idxOut) const {
@@ -893,16 +1392,31 @@ void EditorCanvasWidget::zoomByCenter(double factor) {
 
 void EditorCanvasWidget::setCropMode(bool enabled, double l, double t, double r, double b) {
     cropMode_ = enabled;
-    cropL_ = std::clamp(l, 0.0, 0.96);
-    cropT_ = std::clamp(t, 0.0, 0.96);
-    cropR_ = std::clamp(r, cropL_ + 0.04, 1.0);
-    cropB_ = std::clamp(b, cropT_ + 0.04, 1.0);
+    cropL_ = std::clamp(l, 0.0, 0.996);
+    cropT_ = std::clamp(t, 0.0, 0.996);
+    cropR_ = std::clamp(r, cropL_ + 0.002, 1.0);
+    cropB_ = std::clamp(b, cropT_ + 0.002, 1.0);
     if (enabled) {
+        regionMode_ = false;
         eyedropperMode_ = false;
         actualSize_ = false;
         customZoom_ = false;
         panOffset_ = QPointF(0.0, 0.0);
         emit zoomStateChanged(false);
+    }
+    updateCursorForPos(mapFromGlobal(QCursor::pos()));
+    update();
+}
+
+void EditorCanvasWidget::setRegionMode(bool enabled, double l, double t, double r, double b) {
+    regionMode_ = enabled;
+    regionL_ = std::clamp(l, 0.0, 0.98);
+    regionT_ = std::clamp(t, 0.0, 0.98);
+    regionR_ = std::clamp(r, regionL_ + 0.02, 1.0);
+    regionB_ = std::clamp(b, regionT_ + 0.02, 1.0);
+    if (enabled) {
+        cropMode_ = false;
+        eyedropperMode_ = false;
     }
     updateCursorForPos(mapFromGlobal(QCursor::pos()));
     update();
@@ -995,6 +1509,15 @@ QRectF EditorCanvasWidget::cropScreenRect(const QRectF& imgRect) const {
     );
 }
 
+QRectF EditorCanvasWidget::regionScreenRect(const QRectF& imgRect) const {
+    return QRectF(
+        imgRect.left() + regionL_ * imgRect.width(),
+        imgRect.top() + regionT_ * imgRect.height(),
+        (regionR_ - regionL_) * imgRect.width(),
+        (regionB_ - regionT_) * imgRect.height()
+    );
+}
+
 EditorCanvasWidget::DragHandle EditorCanvasWidget::hitTestCropHandle(const QPointF& pos, const QRectF& c) const {
     constexpr double kTol = 11.0;
     const bool nearL = std::abs(pos.x() - c.left()) <= kTol;
@@ -1024,8 +1547,9 @@ void EditorCanvasWidget::updateCursorForPos(const QPointF& pos) {
         return;
     }
     const QRectF imgR = imageScreenRect();
-    if (cropMode_) {
-        const DragHandle h = hitTestCropHandle(pos, cropScreenRect(imgR));
+    if (cropMode_ || regionMode_) {
+        const QRectF boxR = cropMode_ ? cropScreenRect(imgR) : regionScreenRect(imgR);
+        const DragHandle h = hitTestCropHandle(pos, boxR);
         switch (h) {
             case DragHandle::TopLeft:
             case DragHandle::BottomRight:
@@ -1042,7 +1566,12 @@ void EditorCanvasWidget::updateCursorForPos(const QPointF& pos) {
             case DragHandle::MoveCrop:
                 setCursor(Qt::SizeAllCursor); return;
             default:
-                setCursor(Qt::ArrowCursor); return;
+                if (regionMode_ && imgR.contains(pos)) {
+                    setCursor(Qt::OpenHandCursor);
+                } else {
+                    setCursor(Qt::ArrowCursor);
+                }
+                return;
         }
     }
     if (hasLiveText_ && imgR.contains(pos)) {
@@ -1127,6 +1656,24 @@ void EditorCanvasWidget::paintEvent(QPaintEvent*) {
         for (const QPointF& pt : pts) {
             p.drawRect(QRectF(pt.x() - 5.0, pt.y() - 5.0, 10.0, 10.0));
         }
+    } else if (regionMode_) {
+        const QRectF rr = regionScreenRect(imgR);
+        p.setPen(QPen(QColor(255, 255, 255, 220), 2.0));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(rr);
+        p.setPen(QPen(QColor(0xA8, 0x55, 0xF7), 1.6, Qt::DashLine));
+        p.drawRect(rr);
+
+        p.setBrush(QColor(0xA8, 0x55, 0xF7));
+        p.setPen(QPen(Qt::white, 1.5));
+        const QList<QPointF> pts = {
+            rr.topLeft(), rr.topRight(), rr.bottomRight(), rr.bottomLeft(),
+            QPointF(rr.center().x(), rr.top()), QPointF(rr.center().x(), rr.bottom()),
+            QPointF(rr.left(), rr.center().y()), QPointF(rr.right(), rr.center().y())
+        };
+        for (const QPointF& pt : pts) {
+            p.drawRect(QRectF(pt.x() - 4.5, pt.y() - 4.5, 9.0, 9.0));
+        }
     }
 }
 
@@ -1184,6 +1731,21 @@ void EditorCanvasWidget::mousePressEvent(QMouseEvent* event) {
         return;
     }
 
+    if (regionMode_) {
+        const DragHandle hit = hitTestCropHandle(event->position(), regionScreenRect(imgR));
+        if (hit != DragHandle::None) {
+            activeDrag_ = hit;
+            dragStartPos_ = event->pos();
+            startL_ = regionL_;
+            startT_ = regionT_;
+            startR_ = regionR_;
+            startB_ = regionB_;
+            emit regionDragStarted();
+            event->accept();
+            return;
+        }
+    }
+
     if (hasLiveText_ && imgR.contains(event->position())) {
         const QPointF pt(imgR.left() + std::clamp(liveTextLayer_.posX, 0.02, 0.98) * imgR.width(),
                          imgR.top() + std::clamp(liveTextLayer_.posY, 0.02, 0.98) * imgR.height());
@@ -1226,32 +1788,39 @@ void EditorCanvasWidget::mouseMoveEvent(QMouseEvent* event) {
         event->accept();
         return;
     }
-    if (cropMode_ && activeDrag_ != DragHandle::None) {
+    if ((cropMode_ || regionMode_) && activeDrag_ != DragHandle::None) {
         const QRectF imgR = imageScreenRect();
         const double dx = (event->pos().x() - dragStartPos_.x()) / std::max(1.0, imgR.width());
         const double dy = (event->pos().y() - dragStartPos_.y()) / std::max(1.0, imgR.height());
-        constexpr double kMinSize = 0.04;
+        const double minSz = cropMode_ ? 0.002 : 0.02;
+        double& outL = cropMode_ ? cropL_ : regionL_;
+        double& outT = cropMode_ ? cropT_ : regionT_;
+        double& outR = cropMode_ ? cropR_ : regionR_;
+        double& outB = cropMode_ ? cropB_ : regionB_;
 
         if (activeDrag_ == DragHandle::MoveCrop) {
             const double cw = startR_ - startL_;
             const double ch = startB_ - startT_;
-            cropL_ = std::clamp(startL_ + dx, 0.0, 1.0 - cw);
-            cropT_ = std::clamp(startT_ + dy, 0.0, 1.0 - ch);
-            cropR_ = cropL_ + cw;
-            cropB_ = cropT_ + ch;
+            outL = std::clamp(startL_ + dx, 0.0, 1.0 - cw);
+            outT = std::clamp(startT_ + dy, 0.0, 1.0 - ch);
+            outR = outL + cw;
+            outB = outT + ch;
         } else {
             if (activeDrag_ == DragHandle::Left || activeDrag_ == DragHandle::TopLeft || activeDrag_ == DragHandle::BottomLeft) {
-                cropL_ = std::clamp(startL_ + dx, 0.0, startR_ - kMinSize);
+                outL = std::clamp(startL_ + dx, 0.0, startR_ - minSz);
             }
             if (activeDrag_ == DragHandle::Right || activeDrag_ == DragHandle::TopRight || activeDrag_ == DragHandle::BottomRight) {
-                cropR_ = std::clamp(startR_ + dx, startL_ + kMinSize, 1.0);
+                outR = std::clamp(startR_ + dx, startL_ + minSz, 1.0);
             }
             if (activeDrag_ == DragHandle::Top || activeDrag_ == DragHandle::TopLeft || activeDrag_ == DragHandle::TopRight) {
-                cropT_ = std::clamp(startT_ + dy, 0.0, startB_ - kMinSize);
+                outT = std::clamp(startT_ + dy, 0.0, startB_ - minSz);
             }
             if (activeDrag_ == DragHandle::Bottom || activeDrag_ == DragHandle::BottomLeft || activeDrag_ == DragHandle::BottomRight) {
-                cropB_ = std::clamp(startB_ + dy, startT_ + kMinSize, 1.0);
+                outB = std::clamp(startB_ + dy, startT_ + minSz, 1.0);
             }
+        }
+        if (regionMode_) {
+            emit regionRectAdjusted(regionL_, regionT_, regionR_, regionB_, false);
         }
         update();
         event->accept();
@@ -1270,12 +1839,175 @@ void EditorCanvasWidget::mouseReleaseEvent(QMouseEvent* event) {
             emit textPositionCommitted(liveTextLayer_.posX, liveTextLayer_.posY);
         } else if (cropMode_ && finished != DragHandle::PanImage) {
             emit cropRectAdjusted(cropL_, cropT_, cropR_, cropB_);
+        } else if (regionMode_ && finished != DragHandle::PanImage) {
+            emit regionRectAdjusted(regionL_, regionT_, regionR_, regionB_, true);
         }
         event->accept();
         return;
     }
     QWidget::mouseReleaseEvent(event);
 }
+
+namespace {
+
+class PersonPickerDialog : public QDialog {
+public:
+    PersonPickerDialog(const QString& title,
+                       const QList<QPair<PersonRecord, double>>& entries,
+                       bool showNewPersonOption,
+                       QWidget* parent = nullptr)
+        : QDialog(parent), entries_(entries) {
+        setWindowIcon(QIcon(QStringLiteral(":/icons/lumina.png")));
+        setModal(true);
+        resize(500, 640);
+        setWindowTitle(title);
+
+        auto* root = new QVBoxLayout(this);
+        root->setContentsMargins(16, 16, 16, 16);
+        root->setSpacing(10);
+
+        searchEdit_ = new QLineEdit(this);
+        searchEdit_->setFixedHeight(34);
+        searchEdit_->setPlaceholderText(trUi(QStringLiteral("Поиск по имени или #номеру..."),
+                                             QStringLiteral("Search by name or #number...")));
+        root->addWidget(searchEdit_);
+
+        listWidget_ = new QListWidget(this);
+        listWidget_->setObjectName(QStringLiteral("personPickerList"));
+        listWidget_->setIconSize(QSize(68, 68));
+        listWidget_->setUniformItemSizes(true);
+        listWidget_->setSpacing(3);
+        listWidget_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        root->addWidget(listWidget_, 1);
+
+        auto* botRow = new QHBoxLayout();
+        botRow->setSpacing(8);
+        if (showNewPersonOption) {
+            newPersonBtn_ = new QPushButton(
+                makeUiIcon(UiIconKind::Plus, QColor(0xA8, 0x55, 0xF7), 14),
+                trUi(QStringLiteral("+ Новый человек..."), QStringLiteral("+ New Person...")),
+                this);
+            newPersonBtn_->setObjectName(QStringLiteral("brandSoftBtn"));
+            newPersonBtn_->setFixedHeight(34);
+            botRow->addWidget(newPersonBtn_);
+        }
+        botRow->addStretch(1);
+        auto* cancelBtn = new QPushButton(trUi(QStringLiteral("Отмена"), QStringLiteral("Cancel")), this);
+        cancelBtn->setFixedHeight(34);
+        okBtn_ = new QPushButton(trUi(QStringLiteral("Выбрать"), QStringLiteral("Select")), this);
+        okBtn_->setObjectName(QStringLiteral("primaryBtn"));
+        okBtn_->setFixedHeight(34);
+        okBtn_->setEnabled(false);
+        botRow->addWidget(cancelBtn);
+        botRow->addWidget(okBtn_);
+        root->addLayout(botRow);
+
+        const bool dark = AppSettings::instance().effectiveDarkTheme();
+        btnFilter_ = installSmoothButtons(this, dark);
+        if (dark) {
+            setStyleSheet(QStringLiteral(
+                "QDialog { background-color: #181920; color: #F1F5F9; }"
+                "QLineEdit { background-color: #14161D; border: 1.5px solid #383D4E; border-radius: 8px; padding: 0 10px; color: #F8FAFC; font-size: 13px; }"
+                "QLineEdit:focus { border: 1.5px solid #A855F7; }"
+                "QListWidget#personPickerList { background-color: #1E212B; border: 1px solid #2E3342; border-radius: 10px; padding: 6px; outline: 0; }"
+                "QListWidget#personPickerList::item { padding: 5px 10px; border-radius: 10px; color: #E2E8F0; font-size: 14px; }"
+                "QListWidget#personPickerList::item:hover { background-color: #282C3A; }"
+                "QListWidget#personPickerList::item:selected { background-color: #2E1B4E; color: #E9D5FF; font-weight: 600; }"
+            ) + modernScrollBarQss(true));
+        } else {
+            setStyleSheet(QStringLiteral(
+                "QDialog { background-color: #F8FAFC; color: #0F172A; }"
+                "QLineEdit { background-color: #FFFFFF; border: 1.5px solid #CBD5E1; border-radius: 8px; padding: 0 10px; color: #0F172A; font-size: 13px; }"
+                "QLineEdit:focus { border: 1.5px solid #A855F7; }"
+                "QListWidget#personPickerList { background-color: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 10px; padding: 6px; outline: 0; }"
+                "QListWidget#personPickerList::item { padding: 5px 10px; border-radius: 10px; color: #1E293B; font-size: 14px; }"
+                "QListWidget#personPickerList::item:hover { background-color: #FAF5FF; }"
+                "QListWidget#personPickerList::item:selected { background-color: #F3E8FF; color: #7E22CE; font-weight: 600; }"
+            ) + modernScrollBarQss(false));
+        }
+
+        connect(searchEdit_, &QLineEdit::textChanged, this, [this]() { rebuildList(); });
+        connect(listWidget_, &QListWidget::currentItemChanged, this, [this](QListWidgetItem* cur, QListWidgetItem*) {
+            okBtn_->setEnabled(cur != nullptr && cur->data(Qt::UserRole).toLongLong() > 0);
+        });
+        connect(listWidget_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
+            if (!item) return;
+            const qint64 pid = item->data(Qt::UserRole).toLongLong();
+            if (pid > 0) {
+                selectedPersonId_ = pid;
+                createNewRequested_ = false;
+                accept();
+            }
+        });
+        connect(okBtn_, &QPushButton::clicked, this, [this]() {
+            QListWidgetItem* cur = listWidget_->currentItem();
+            if (!cur) return;
+            const qint64 pid = cur->data(Qt::UserRole).toLongLong();
+            if (pid > 0) {
+                selectedPersonId_ = pid;
+                createNewRequested_ = false;
+                accept();
+            }
+        });
+        if (newPersonBtn_) {
+            connect(newPersonBtn_, &QPushButton::clicked, this, [this]() {
+                selectedPersonId_ = 0;
+                createNewRequested_ = true;
+                accept();
+            });
+        }
+        connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+
+        rebuildList();
+        searchEdit_->setFocus();
+    }
+
+    qint64 selectedPersonId() const { return selectedPersonId_; }
+    bool isCreateNewRequested() const { return createNewRequested_; }
+
+private:
+    void rebuildList() {
+        listWidget_->clear();
+        okBtn_->setEnabled(false);
+        const QString q = searchEdit_->text().trimmed();
+        for (const auto& entry : entries_) {
+            const PersonRecord& pr = entry.first;
+            const double sim = entry.second;
+            const QString cname = pr.name.isEmpty()
+                                      ? trUi(QString("Неизвестный #%1").arg(pr.id),
+                                             QString("Unknown #%1").arg(pr.id))
+                                      : pr.name;
+            const QString idTag = QString("#%1").arg(pr.id);
+            if (!q.isEmpty() && !cname.contains(q, Qt::CaseInsensitive) && !idTag.contains(q, Qt::CaseInsensitive)) {
+                continue;
+            }
+            const int pct = (sim >= 0.0) ? qRound(std::clamp(sim, 0.0, 1.0) * 100.0) : -1;
+            const QString lbl = (pct >= 10)
+                                    ? trUi(QString("%1  ·  %2 фото · совп. %3%").arg(cname).arg(pr.photoCount).arg(pct),
+                                           QString("%1  ·  %2 photos · %3% match").arg(cname).arg(pr.photoCount).arg(pct))
+                                    : trUi(QString("%1  ·  %2 фото").arg(cname).arg(pr.photoCount),
+                                           QString("%1  ·  %2 photos").arg(cname).arg(pr.photoCount));
+            auto* item = new QListWidgetItem(makePickerFaceIcon(pr.coverThumbPng, 68), lbl);
+            item->setSizeHint(QSize(0, 78));
+            item->setData(Qt::UserRole, pr.id);
+            listWidget_->addItem(item);
+        }
+        if (listWidget_->count() > 0) {
+            listWidget_->setCurrentRow(0);
+        }
+    }
+
+    QList<QPair<PersonRecord, double>> entries_;
+    SmoothButtonFilter* btnFilter_ = nullptr;
+    QLineEdit* searchEdit_ = nullptr;
+    QListWidget* listWidget_ = nullptr;
+    QPushButton* newPersonBtn_ = nullptr;
+    QPushButton* okBtn_ = nullptr;
+    qint64 selectedPersonId_ = 0;
+    bool createNewRequested_ = false;
+};
+
+} // namespace
 
 // ==================== MAIN WINDOW ====================
 MainWindow::MainWindow(LibraryDatabase* db, QWidget* parent)
@@ -1301,11 +2033,22 @@ MainWindow::MainWindow(LibraryDatabase* db, QWidget* parent)
         }
     });
 
+    scrollThumbTimer_ = new QTimer(this);
+    scrollThumbTimer_->setSingleShot(true);
+    scrollThumbTimer_->setInterval(65);
+    connect(scrollThumbTimer_, &QTimer::timeout, this, &MainWindow::prioritizeVisibleThumbnails);
+
+    filmstripThumbTimer_ = new QTimer(this);
+    filmstripThumbTimer_->setSingleShot(true);
+    filmstripThumbTimer_->setInterval(65);
+    connect(filmstripThumbTimer_, &QTimer::timeout, this, &MainWindow::prioritizeEditorFilmstripThumbnails);
+
     {
         QSettings st(QStringLiteral("Lumina"), QStringLiteral("LuminaPhoto"));
         collectionCollapsed_ = st.value(QStringLiteral("sidebar/collectionCollapsed"), false).toBool();
         albumsCollapsed_ = st.value(QStringLiteral("sidebar/albumsCollapsed"), false).toBool();
         foldersCollapsed_ = st.value(QStringLiteral("sidebar/foldersCollapsed"), false).toBool();
+        peopleCollapsed_ = st.value(QStringLiteral("sidebar/peopleCollapsed"), false).toBool();
     }
 
     setupUi();
@@ -1319,7 +2062,8 @@ MainWindow::MainWindow(LibraryDatabase* db, QWidget* parent)
 
     reloadSidebar();
     reloadPhotoGrid();
-    QTimer::singleShot(120, this, &MainWindow::pruneMissingFilesAsync);
+    QTimer::singleShot(180, this, &MainWindow::pruneMissingFilesAsync);
+    scheduleFaceScanAsync(2500);
 }
 
 MainWindow::~MainWindow() {
@@ -1363,10 +2107,24 @@ void MainWindow::resizeEvent(QResizeEvent* event) {
 }
 
 void MainWindow::keyPressEvent(QKeyEvent* event) {
+    QWidget* fw = QApplication::focusWidget();
+    const bool typingText = qobject_cast<QLineEdit*>(fw) != nullptr ||
+                            qobject_cast<QPlainTextEdit*>(fw) != nullptr;
+    if (!typingText && (event->matches(QKeySequence::Copy) ||
+                        ((event->modifiers() & Qt::ControlModifier) && event->key() == Qt::Key_C))) {
+        if (mainStack_ && mainStack_->currentIndex() == 0) {
+            copySelectedPhotoToClipboard();
+            event->accept();
+            return;
+        }
+        if (mainStack_ && mainStack_->currentIndex() == 1) {
+            copyCurrentEditorPhoto();
+            event->accept();
+            return;
+        }
+    }
+
     if (mainStack_ && mainStack_->currentIndex() == 1) {
-        QWidget* fw = QApplication::focusWidget();
-        const bool typingText = qobject_cast<QLineEdit*>(fw) != nullptr ||
-                                qobject_cast<QPlainTextEdit*>(fw) != nullptr;
         if (!typingText) {
             if (event->key() == Qt::Key_Left) {
                 openRelativePhotoInEditor(-1);
@@ -1484,12 +2242,53 @@ void MainWindow::setupUi() {
     sidebarList_->setTextElideMode(Qt::ElideRight);
     sidebarList_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     sidebarList_->setContextMenuPolicy(Qt::CustomContextMenu);
+    sidebarList_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    if (sidebarList_->verticalScrollBar()) sidebarList_->verticalScrollBar()->setSingleStep(14);
+    sidebarList_->setItemDelegate(new SidebarItemDelegate(sidebarList_));
     sidebarList_->installEventFilter(this);
 
     auto* gridContainer = new QWidget(libSplitter_);
     auto* gridVBox = new QVBoxLayout(gridContainer);
     gridVBox->setContentsMargins(0, 0, 0, 0);
     gridVBox->setSpacing(0);
+
+    // Picasa-style inline Person Naming Banner (visible when filtering by a person)
+    personBanner_ = new QWidget(gridContainer);
+    personBanner_->setObjectName(QStringLiteral("personBanner"));
+    personBanner_->setFixedHeight(54);
+    personBanner_->setVisible(false);
+    auto* pbLay = new QHBoxLayout(personBanner_);
+    pbLay->setContentsMargins(16, 6, 16, 6);
+    pbLay->setSpacing(10);
+
+    personBannerFace_ = new QLabel(personBanner_);
+    personBannerFace_->setFixedSize(38, 38);
+    personBannerFace_->setScaledContents(false);
+
+    personBannerTitle_ = new QLabel(personBanner_);
+    personNameEdit_ = new QLineEdit(personBanner_);
+    personNameEdit_->setFixedHeight(32);
+    personNameEdit_->setMaximumWidth(260);
+    personSaveBtn_ = new QPushButton(personBanner_);
+    personSaveBtn_->setObjectName(QStringLiteral("primaryBtn"));
+    personSaveBtn_->setFixedHeight(32);
+    personMergeBtn_ = new QPushButton(personBanner_);
+    personMergeBtn_->setObjectName(QStringLiteral("brandSoftBtn"));
+    personMergeBtn_->setFixedHeight(32);
+    personManageBtn_ = new QPushButton(personBanner_);
+    personManageBtn_->setFixedHeight(32);
+    personHideBtn_ = new QPushButton(personBanner_);
+    personHideBtn_->setFixedHeight(32);
+
+    pbLay->addWidget(personBannerFace_);
+    pbLay->addWidget(personBannerTitle_);
+    pbLay->addWidget(personNameEdit_);
+    pbLay->addWidget(personSaveBtn_);
+    pbLay->addWidget(personMergeBtn_);
+    pbLay->addStretch();
+    pbLay->addWidget(personManageBtn_);
+    pbLay->addWidget(personHideBtn_);
+    gridVBox->addWidget(personBanner_);
 
     gridContentStack_ = new QStackedWidget(gridContainer);
 
@@ -1535,8 +2334,10 @@ void MainWindow::setupUi() {
     photoGrid_->setSelectionMode(QAbstractItemView::ExtendedSelection);
     photoGrid_->setContextMenuPolicy(Qt::CustomContextMenu);
     photoGrid_->setSpacing(0);
-    photoGrid_->setIconSize(QSize(thumbSize_, thumbSize_ * 3 / 4));
-    photoGrid_->setGridSize(QSize(thumbSize_ + 22, thumbSize_ * 3 / 4 + 44));
+    photoGrid_->setThumbnailProvider([this](const QString& fp) {
+        return thumbPixmapCache_.value(fp);
+    });
+    photoGrid_->syncGridGeometry(thumbSize_);
 
     gridContentStack_->addWidget(emptyHost);
     gridContentStack_->addWidget(photoGrid_);
@@ -1544,49 +2345,111 @@ void MainWindow::setupUi() {
 
     trayBar_ = new QWidget(gridContainer);
     trayBar_->setObjectName(QStringLiteral("trayBar"));
-    trayBar_->setFixedHeight(56);
+    trayBar_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    trayBar_->setFixedHeight(90);
     trayBar_->setVisible(false);
-    auto* trayLayout = new QHBoxLayout(trayBar_);
-    trayLayout->setContentsMargins(16, 0, 16, 0);
+    auto* trayOuterLay = new QVBoxLayout(trayBar_);
+    trayOuterLay->setContentsMargins(0, 0, 0, 0);
+    trayOuterLay->setSpacing(0);
+
+    // Tier 1 (visible only inside a Person pack): clear explicit face-pack correction actions
+    trayPersonRow_ = new QWidget(trayBar_);
+    trayPersonRow_->setObjectName(QStringLiteral("trayPersonRow"));
+    trayPersonRow_->setFixedHeight(44);
+    trayPersonRow_->setVisible(false);
+    auto* trayPersonLay = new QHBoxLayout(trayPersonRow_);
+    trayPersonLay->setContentsMargins(16, 4, 16, 4);
+    trayPersonLay->setSpacing(8);
+
+    trayPersonRowLabel_ = new QLabel(trayPersonRow_);
+    trayRemoveFromPersonBtn_ = new QPushButton(trayPersonRow_);
+    trayRemoveFromPersonBtn_->setObjectName(QStringLiteral("dangerBtn"));
+    trayRemoveFromPersonBtn_->setFixedHeight(kBtnH);
+    trayCreateNewPersonBtn_ = new QPushButton(trayPersonRow_);
+    trayCreateNewPersonBtn_->setObjectName(QStringLiteral("brandSoftBtn"));
+    trayCreateNewPersonBtn_->setFixedHeight(kBtnH);
+    trayMovePersonBtn_ = new QPushButton(trayPersonRow_);
+    trayMovePersonBtn_->setObjectName(QStringLiteral("brandSoftBtn"));
+    trayMovePersonBtn_->setFixedHeight(kBtnH);
+
+    trayPersonLay->addWidget(trayPersonRowLabel_);
+    trayPersonLay->addSpacing(4);
+    trayPersonLay->addWidget(trayRemoveFromPersonBtn_);
+    trayPersonLay->addWidget(trayMovePersonBtn_);
+    trayPersonLay->addWidget(trayCreateNewPersonBtn_);
+    trayPersonLay->addStretch(1);
+
+    // Tier 2 (always visible when photos are selected): primary selection actions
+    auto* trayMainRow = new QWidget(trayBar_);
+    trayMainRow->setFixedHeight(46);
+    auto* trayLayout = new QHBoxLayout(trayMainRow);
+    trayLayout->setContentsMargins(16, 4, 16, 4);
     trayLayout->setSpacing(8);
 
-    trayInfoLabel_ = new QLabel(trayBar_);
+    trayInfoLabel_ = new QLabel(trayMainRow);
 
-    trayStarBtn_ = new QPushButton(trayBar_);
+    trayStarBtn_ = new QPushButton(trayMainRow);
     trayStarBtn_->setObjectName(QStringLiteral("starBtnActive"));
     trayStarBtn_->setFixedHeight(kBtnH);
     trayStarBtn_->setIcon(makeUnifiedStarIcon(true, 16));
-    trayUnstarBtn_ = new QPushButton(trayBar_);
+    trayUnstarBtn_ = new QPushButton(trayMainRow);
     trayUnstarBtn_->setFixedHeight(kBtnH);
     trayUnstarBtn_->setIcon(makeUnifiedStarIcon(false, 16));
 
-    albumLbl_ = new QLabel(trayBar_);
-    trayAlbumCombo_ = new QComboBox(trayBar_);
-    trayAlbumCombo_->setMinimumWidth(140);
-    trayAlbumCombo_->setFixedHeight(kBtnH);
-    trayAddToAlbumBtn_ = new QPushButton(trayBar_);
-    trayAddToAlbumBtn_->setFixedHeight(kBtnH);
-    trayNewAlbBtn_ = new QPushButton(trayBar_);
-    trayNewAlbBtn_->setFixedHeight(kBtnH);
-
-    openSelectedBtn_ = new QPushButton(trayBar_);
+    trayCopyBtn_ = new QPushButton(trayMainRow);
+    trayCopyBtn_->setObjectName(QStringLiteral("brandSoftBtn"));
+    trayCopyBtn_->setFixedHeight(kBtnH);
+    trayDeleteDiskBtn_ = new QPushButton(trayMainRow);
+    trayDeleteDiskBtn_->setObjectName(QStringLiteral("dangerBtn"));
+    trayDeleteDiskBtn_->setFixedHeight(kBtnH);
+    openSelectedBtn_ = new QPushButton(trayMainRow);
     openSelectedBtn_->setObjectName(QStringLiteral("primaryBtn"));
     openSelectedBtn_->setFixedHeight(kBtnH);
-    clearSelBtn_ = new QPushButton(trayBar_);
+    clearSelBtn_ = new QPushButton(trayMainRow);
     clearSelBtn_->setFixedHeight(kBtnH);
 
     trayLayout->addWidget(trayInfoLabel_);
-    trayLayout->addSpacing(6);
+    trayLayout->addSpacing(4);
     trayLayout->addWidget(trayStarBtn_);
     trayLayout->addWidget(trayUnstarBtn_);
-    trayLayout->addStretch();
-    trayLayout->addWidget(albumLbl_);
-    trayLayout->addWidget(trayAlbumCombo_);
-    trayLayout->addWidget(trayAddToAlbumBtn_);
-    trayLayout->addWidget(trayNewAlbBtn_);
-    trayLayout->addSpacing(6);
+    trayLayout->addWidget(trayCopyBtn_);
+    trayLayout->addWidget(trayDeleteDiskBtn_);
+    trayLayout->addStretch(1);
     trayLayout->addWidget(openSelectedBtn_);
     trayLayout->addWidget(clearSelBtn_);
+
+    // Tier 3 (always visible when photos are selected): dedicated album assignment row (prevents combo overlap)
+    trayAlbumRow_ = new QWidget(trayBar_);
+    trayAlbumRow_->setObjectName(QStringLiteral("trayAlbumRow"));
+    trayAlbumRow_->setFixedHeight(44);
+    auto* trayAlbumLay = new QHBoxLayout(trayAlbumRow_);
+    trayAlbumLay->setContentsMargins(16, 4, 16, 4);
+    trayAlbumLay->setSpacing(8);
+
+    albumLbl_ = new QLabel(trayAlbumRow_);
+    trayAlbumCombo_ = new QComboBox(trayAlbumRow_);
+    trayAlbumCombo_->setMinimumWidth(160);
+    trayAlbumCombo_->setMaximumWidth(280);
+    trayAlbumCombo_->setFixedHeight(kBtnH);
+    trayAddToAlbumBtn_ = new QPushButton(trayAlbumRow_);
+    trayAddToAlbumBtn_->setFixedHeight(kBtnH);
+    trayRemoveFromAlbumBtn_ = new QPushButton(trayAlbumRow_);
+    trayRemoveFromAlbumBtn_->setObjectName(QStringLiteral("dangerBtn"));
+    trayRemoveFromAlbumBtn_->setFixedHeight(kBtnH);
+    trayRemoveFromAlbumBtn_->setVisible(false);
+    trayNewAlbBtn_ = new QPushButton(trayAlbumRow_);
+    trayNewAlbBtn_->setFixedHeight(kBtnH);
+
+    trayAlbumLay->addWidget(albumLbl_);
+    trayAlbumLay->addWidget(trayAlbumCombo_);
+    trayAlbumLay->addWidget(trayAddToAlbumBtn_);
+    trayAlbumLay->addWidget(trayRemoveFromAlbumBtn_);
+    trayAlbumLay->addWidget(trayNewAlbBtn_);
+    trayAlbumLay->addStretch(1);
+
+    trayOuterLay->addWidget(trayPersonRow_);
+    trayOuterLay->addWidget(trayMainRow);
+    trayOuterLay->addWidget(trayAlbumRow_);
     gridVBox->addWidget(trayBar_);
 
     libSplitter_->addWidget(sidebarList_);
@@ -1647,6 +2510,8 @@ void MainWindow::setupUi() {
     editorFilmstrip_->setWrapping(false);
     editorFilmstrip_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     editorFilmstrip_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    editorFilmstrip_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    if (editorFilmstrip_->horizontalScrollBar()) editorFilmstrip_->horizontalScrollBar()->setSingleStep(16);
     editorFilmstrip_->setIconSize(QSize(44, 32));
     editorFilmstrip_->setGridSize(QSize(52, 40));
     editorFilmstrip_->setUniformItemSizes(true);
@@ -1654,6 +2519,9 @@ void MainWindow::setupUi() {
     editorFilmstrip_->setMinimumWidth(110);
     editorFilmstrip_->setMaximumWidth(360);
     editorFilmstripDelegate_ = new FilmstripDelegate(AppSettings::instance().effectiveDarkTheme(), editorFilmstrip_);
+    editorFilmstripDelegate_->setThumbnailProvider([this](const QString& fp) {
+        return thumbPixmapCache_.value(fp);
+    });
     editorFilmstrip_->setItemDelegate(editorFilmstripDelegate_);
 
     editorCompareBtn_ = new QPushButton(edTop_);
@@ -1676,6 +2544,11 @@ void MainWindow::setupUi() {
     undoBtn_->setFixedHeight(kBtnH);
     undoBtn_->setFocusPolicy(Qt::NoFocus);
     undoBtn_->setEnabled(false);
+
+    redoBtn_ = new QPushButton(edTop_);
+    redoBtn_->setFixedHeight(kBtnH);
+    redoBtn_->setFocusPolicy(Qt::NoFocus);
+    redoBtn_->setEnabled(false);
 
     resetEditsBtn_ = new QPushButton(edTop_);
     resetEditsBtn_->setFixedHeight(kBtnH);
@@ -1707,6 +2580,7 @@ void MainWindow::setupUi() {
     edTopLayout->addWidget(editorZoomBtn_);
     edTopLayout->addWidget(edBackdropBtn_);
     edTopLayout->addWidget(undoBtn_);
+    edTopLayout->addWidget(redoBtn_);
     edTopLayout->addWidget(resetEditsBtn_);
     edTopLayout->addWidget(edRightToggleBtn_);
     edTopLayout->addWidget(exportBtn_);
@@ -1876,7 +2750,13 @@ void MainWindow::setupUi() {
     edTabs_->addTab(tabArtScroll, QString());
     edTabs_->addTab(tabFramesScroll, QString());
     edLeftLay->addWidget(edTabs_, 0);
-    connect(edTabs_, &QTabWidget::currentChanged, this, [this](int) {
+    connect(edTabs_, &QTabWidget::currentChanged, this, [this](int idx) {
+        if (idx != 0) {
+            if (editorCanvas_ && editorCanvas_->isCropMode()) {
+                setCropEditingEnabled(false, false);
+            }
+            setStraightenPanelVisible(false);
+        }
         if (edLeftPane_) {
             QTimer::singleShot(0, this, [this]() {
                 if (edLeftPane_) adaptLeftPaneLayout(edLeftPane_->width());
@@ -1922,12 +2802,27 @@ void MainWindow::setupUi() {
     textCtrlLay->addWidget(textLayerSizeRow_);
     textCtrlLay->addLayout(textBtnsRow);
 
+    pixelateRegionWidget_ = new QWidget(activeEffectBox_);
+    pixelateRegionWidget_->setVisible(false);
+    auto* pixRegLay = new QHBoxLayout(pixelateRegionWidget_);
+    pixRegLay->setContentsMargins(0, 0, 0, 0);
+    pixRegLay->setSpacing(6);
+    pixelateRegionToggleBtn_ = new QPushButton(pixelateRegionWidget_);
+    pixelateRegionToggleBtn_->setObjectName(QStringLiteral("brandSoftBtn"));
+    pixelateRegionToggleBtn_->setCheckable(true);
+    pixelateRegionToggleBtn_->setFixedHeight(30);
+    pixelateRegionResetBtn_ = new QPushButton(pixelateRegionWidget_);
+    pixelateRegionResetBtn_->setFixedHeight(30);
+    pixRegLay->addWidget(pixelateRegionToggleBtn_, 1);
+    pixRegLay->addWidget(pixelateRegionResetBtn_);
+
     effectIntensityRow_ = new MagneticSliderRow(QString(), 0, 100, 80, QStringLiteral("%"), activeEffectBox_);
     effectParam2Row_ = new MagneticSliderRow(QString(), 0, 100, 50, QString(), activeEffectBox_);
     effectParam2Row_->setVisible(false);
 
     effBoxLay->addLayout(effHead);
     effBoxLay->addWidget(textControlsWidget_);
+    effBoxLay->addWidget(pixelateRegionWidget_);
     effBoxLay->addWidget(effectIntensityRow_);
     effBoxLay->addWidget(effectParam2Row_);
     edLeftLay->addWidget(activeEffectBox_, 0);
@@ -1935,6 +2830,7 @@ void MainWindow::setupUi() {
 
     // ---- CENTER: INTERACTIVE CANVAS + CAPTION + BOTTOM STATUS BAR ----
     auto* centerWrapper = new QWidget(edBody_);
+    centerWrapper->setMinimumWidth(340);
     auto* centerVBox = new QVBoxLayout(centerWrapper);
     centerVBox->setContentsMargins(0, 0, 0, 0);
     centerVBox->setSpacing(0);
@@ -1952,14 +2848,42 @@ void MainWindow::setupUi() {
     cropCanvasBar_->setVisible(false);
     cropCanvasBar_->setStyleSheet(QStringLiteral(
         "QWidget#cropCanvasBar { background-color: rgba(15, 23, 42, 235); border: 1px solid #A855F7; border-radius: 10px; }"
+        "QLineEdit#cropDimEdit { background-color: #1E293B; color: #F8FAFC; border: 1px solid rgba(168, 85, 247, 180); border-radius: 7px; padding: 2px 6px; font-size: 13px; font-weight: 700; selection-background-color: #A855F7; selection-color: #FFFFFF; }"
+        "QLineEdit#cropDimEdit:focus { border: 1.5px solid #C084FC; background-color: #2E1B4E; color: #FFFFFF; }"
     ));
     auto* ccLay = new QHBoxLayout(cropCanvasBar_);
     ccLay->setContentsMargins(12, 8, 12, 8);
-    ccLay->setSpacing(8);
+    ccLay->setSpacing(6);
+    ccIconLbl_ = new QLabel(cropCanvasBar_);
+    ccIconLbl_->setFixedSize(18, 18);
+    ccIconLbl_->setAlignment(Qt::AlignCenter);
     ccTitle_ = new QLabel(cropCanvasBar_);
     ccTitle_->setStyleSheet(QStringLiteral("color: #F8FAFC; font-weight: 700; font-size: 12px;"));
+    ccTitle_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+
+    cropWidthEdit_ = new QLineEdit(cropCanvasBar_);
+    cropWidthEdit_->setObjectName(QStringLiteral("cropDimEdit"));
+    cropWidthEdit_->setFixedSize(84, 30);
+    cropWidthEdit_->setMaxLength(5);
+    cropWidthEdit_->setAlignment(Qt::AlignCenter);
+    cropWidthEdit_->setValidator(new QIntValidator(1, 50000, cropWidthEdit_));
+
+    cropTimesLbl_ = new QLabel(QStringLiteral("×"), cropCanvasBar_);
+    cropTimesLbl_->setStyleSheet(QStringLiteral("color: #94A3B8; font-weight: 700; font-size: 13px;"));
+
+    cropHeightEdit_ = new QLineEdit(cropCanvasBar_);
+    cropHeightEdit_->setObjectName(QStringLiteral("cropDimEdit"));
+    cropHeightEdit_->setFixedSize(84, 30);
+    cropHeightEdit_->setMaxLength(5);
+    cropHeightEdit_->setAlignment(Qt::AlignCenter);
+    cropHeightEdit_->setValidator(new QIntValidator(1, 50000, cropHeightEdit_));
+
+    cropPxUnitLbl_ = new QLabel(QStringLiteral("px"), cropCanvasBar_);
+    cropPxUnitLbl_->setStyleSheet(QStringLiteral("color: #94A3B8; font-size: 12px; font-weight: 600;"));
+
     cropCanvasInfoLabel_ = new QLabel(cropCanvasBar_);
     cropCanvasInfoLabel_->setStyleSheet(QStringLiteral("color: #E9D5FF; font-size: 12px; font-weight: 600;"));
+
     canvasApplyCropBtn_ = new QPushButton(cropCanvasBar_);
     canvasApplyCropBtn_->setObjectName(QStringLiteral("primaryBtn"));
     canvasApplyCropBtn_->setFixedHeight(30);
@@ -1970,9 +2894,17 @@ void MainWindow::setupUi() {
     canvasCloseCropBtn_ = new QPushButton(cropCanvasBar_);
     canvasCloseCropBtn_->setFixedHeight(30);
     canvasCloseCropBtn_->setFocusPolicy(Qt::NoFocus);
+
+    ccLay->addWidget(ccIconLbl_);
     ccLay->addWidget(ccTitle_);
     ccLay->addSpacing(6);
-    ccLay->addWidget(cropCanvasInfoLabel_, 1);
+    ccLay->addWidget(cropWidthEdit_);
+    ccLay->addWidget(cropTimesLbl_);
+    ccLay->addWidget(cropHeightEdit_);
+    ccLay->addWidget(cropPxUnitLbl_);
+    ccLay->addSpacing(4);
+    ccLay->addWidget(cropCanvasInfoLabel_);
+    ccLay->addStretch(1);
     ccLay->addWidget(canvasApplyCropBtn_);
     ccLay->addWidget(canvasResetCropBtn_);
     ccLay->addWidget(canvasCloseCropBtn_);
@@ -1980,7 +2912,8 @@ void MainWindow::setupUi() {
     editorCaptionEdit_ = new QLineEdit(canvasPane);
     editorCaptionEdit_->setAlignment(Qt::AlignCenter);
     editorCaptionEdit_->setStyleSheet(QStringLiteral(
-        "background-color: rgba(255, 255, 255, 18); color: #F4F4F5; border: 1px solid rgba(255, 255, 255, 28); border-radius: 8px; padding: 7px 12px; font-size: 13px;"
+        "QLineEdit { background-color: rgba(255, 255, 255, 16); color: #F4F4F5; border: 1px solid rgba(168, 85, 247, 72); border-radius: 8px; padding: 7px 12px; font-size: 13px; }"
+        "QLineEdit:focus { background-color: rgba(46, 27, 78, 95); border: 1.5px solid #A855F7; }"
     ));
 
     canvasLay->addWidget(editorCanvas_, 1);
@@ -1990,9 +2923,20 @@ void MainWindow::setupUi() {
 
     edBottomBar_ = new QWidget(centerWrapper);
     edBottomBar_->setObjectName(QStringLiteral("edBottomBar"));
-    edBottomBar_->setFixedHeight(48);
-    auto* edBotLay = new QHBoxLayout(edBottomBar_);
-    edBotLay->setContentsMargins(16, 0, 16, 0);
+    edBottomBar_->setFixedHeight(74);
+    edBottomBar_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    auto* edBotOuter = new QVBoxLayout(edBottomBar_);
+    edBotOuter->setContentsMargins(14, 6, 14, 8);
+    edBotOuter->setSpacing(6);
+
+    editorMetaStatus_ = new QLabel(edBottomBar_);
+    editorMetaStatus_->setAlignment(Qt::AlignCenter);
+    editorMetaStatus_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    editorMetaStatus_->setMinimumWidth(40);
+    edBotOuter->addWidget(editorMetaStatus_);
+
+    auto* edBotLay = new QHBoxLayout();
+    edBotLay->setContentsMargins(0, 0, 0, 0);
     edBotLay->setSpacing(8);
 
     editorStarBtn_ = new QPushButton(edBottomBar_);
@@ -2003,19 +2947,31 @@ void MainWindow::setupUi() {
     editorStarBtn_->setIcon(makeUnifiedStarIcon(false, 16));
 
     rotLeftBtn_ = new QPushButton(QStringLiteral("-90°"), edBottomBar_);
+    rotLeftBtn_->setObjectName(QStringLiteral("brandSoftBtn"));
     rotLeftBtn_->setFixedHeight(32);
     rotLeftBtn_->setFocusPolicy(Qt::NoFocus);
     rotRightBtn_ = new QPushButton(QStringLiteral("+90°"), edBottomBar_);
+    rotRightBtn_->setObjectName(QStringLiteral("brandSoftBtn"));
     rotRightBtn_->setFixedHeight(32);
     rotRightBtn_->setFocusPolicy(Qt::NoFocus);
-    editorMetaStatus_ = new QLabel(edBottomBar_);
+
+    edRevealBtn_ = new QPushButton(edBottomBar_);
+    edRevealBtn_->setObjectName(QStringLiteral("brandSoftBtn"));
+    edRevealBtn_->setFixedHeight(32);
+    edRevealBtn_->setFocusPolicy(Qt::NoFocus);
+
+    edCopyPhotoBtn_ = new QPushButton(edBottomBar_);
+    edCopyPhotoBtn_->setObjectName(QStringLiteral("primaryBtn"));
+    edCopyPhotoBtn_->setFixedHeight(32);
+    edCopyPhotoBtn_->setFocusPolicy(Qt::NoFocus);
 
     edBotLay->addWidget(editorStarBtn_);
     edBotLay->addWidget(rotLeftBtn_);
     edBotLay->addWidget(rotRightBtn_);
-    edBotLay->addSpacing(8);
-    edBotLay->addWidget(editorMetaStatus_);
-    edBotLay->addStretch();
+    edBotLay->addStretch(1);
+    edBotLay->addWidget(edRevealBtn_);
+    edBotLay->addWidget(edCopyPhotoBtn_);
+    edBotOuter->addLayout(edBotLay);
     centerVBox->addWidget(edBottomBar_);
 
     // ---- RIGHT PANE: PHOTOSHOP EFFECT STACK + HISTOGRAM + EXIF & AI METADATA + PSD LAYERS ----
@@ -2152,20 +3108,75 @@ void MainWindow::setupUi() {
     });
     connect(thumbSlider_, &QSlider::valueChanged, this, [this](int val) {
         thumbSize_ = val;
-        photoGrid_->setIconSize(QSize(thumbSize_, thumbSize_ * 3 / 4));
-        photoGrid_->setGridSize(QSize(thumbSize_ + 22, thumbSize_ * 3 / 4 + 44));
+        photoGrid_->syncGridGeometry(thumbSize_);
         prioritizeVisibleThumbnails();
     });
 
-    connect(photoGrid_->verticalScrollBar(), &QScrollBar::valueChanged, this, [this]() {
+    connect(edRevealBtn_, &QPushButton::clicked, this, [this]() {
+        revealFileInExplorer(editingRecord_.filePath);
+    });
+    connect(edCopyPhotoBtn_, &QPushButton::clicked, this, &MainWindow::copyCurrentEditorPhoto);
+
+    auto saveInlinePersonName = [this]() {
+        if (currentPersonFilter_ <= 0) return;
+        const QString newName = personNameEdit_->text().trimmed();
+        db_->renamePerson(currentPersonFilter_, newName);
+        if (!newName.isEmpty()) {
+            const QList<PersonRecord> allP = db_->listPeople(false);
+            for (const PersonRecord& pr : allP) {
+                if (pr.name.compare(newName, Qt::CaseInsensitive) == 0) {
+                    currentPersonFilter_ = pr.id;
+                    break;
+                }
+            }
+        }
+        reloadSidebar();
+        updatePersonBanner();
+        reloadPhotoGrid();
+    };
+    connect(personSaveBtn_, &QPushButton::clicked, this, saveInlinePersonName);
+    connect(personNameEdit_, &QLineEdit::returnPressed, this, saveInlinePersonName);
+    connect(personMergeBtn_, &QPushButton::clicked, this, [this]() {
+        if (currentPersonFilter_ <= 0 || !db_) return;
+        const QList<QPair<PersonRecord, double>> cands = db_->listMergeCandidatesFor(currentPersonFilter_);
+        if (cands.isEmpty()) return;
+        PersonPickerDialog dlg(
+            trUi(QStringLiteral("Объединить с человеком"), QStringLiteral("Merge with Person")),
+            cands, false, this);
+        if (dlg.exec() != QDialog::Accepted) return;
+        const qint64 targetId = dlg.selectedPersonId();
+        if (targetId > 0 && db_->mergePeople(targetId, currentPersonFilter_)) {
+            currentPersonFilter_ = targetId;
+            reloadSidebar();
+            updatePersonBanner();
+            reloadPhotoGrid();
+        }
+    });
+    connect(personManageBtn_, &QPushButton::clicked, this, &MainWindow::openPeopleManagerDialog);
+    connect(personHideBtn_, &QPushButton::clicked, this, [this]() {
+        if (currentPersonFilter_ <= 0) return;
+        db_->setPersonHidden(currentPersonFilter_, true);
+        currentPersonFilter_ = 0;
+        reloadSidebar();
+        updatePersonBanner();
+        reloadPhotoGrid();
+    });
+
+    connect(libSplitter_, &QSplitter::splitterMoved, this, [this](int, int) {
         prioritizeVisibleThumbnails();
+    });
+    connect(photoGrid_, &PhotoGridWidget::viewportLayoutChanged, this, [this]() {
+        prioritizeVisibleThumbnails();
+    });
+    connect(photoGrid_->verticalScrollBar(), &QScrollBar::valueChanged, this, [this]() {
+        if (scrollThumbTimer_ && !scrollThumbTimer_->isActive()) {
+            scrollThumbTimer_->start();
+        }
     });
     connect(photoGrid_, &PhotoGridWidget::cardStarClicked, this, &MainWindow::toggleRowStarred);
     connect(photoGrid_, &PhotoGridWidget::cardPlusClicked, this, &MainWindow::showRowAlbumMenu);
     connect(photoGrid_, &QListWidget::itemSelectionChanged, this, [this]() {
-        const int cnt = photoGrid_->selectedItems().size();
-        trayBar_->setVisible(cnt > 0);
-        trayInfoLabel_->setText(trUi(QString("Выбрано: %1").arg(cnt), QString("Selected: %1").arg(cnt)));
+        updateTrayBarState();
     });
     connect(photoGrid_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
         const int row = photoGrid_->row(item);
@@ -2174,10 +3185,41 @@ void MainWindow::setupUi() {
         }
     });
     connect(photoGrid_, &QListWidget::customContextMenuRequested, this, &MainWindow::showPhotoGridContextMenu);
+    auto* gridCopyShortcut = new QShortcut(QKeySequence::Copy, photoGrid_, nullptr, nullptr, Qt::WidgetWithChildrenShortcut);
+    connect(gridCopyShortcut, &QShortcut::activated, this, &MainWindow::copySelectedPhotoToClipboard);
+    auto* gridDeleteShortcut = new QShortcut(QKeySequence::Delete, photoGrid_, nullptr, nullptr, Qt::WidgetWithChildrenShortcut);
+    connect(gridDeleteShortcut, &QShortcut::activated, this, &MainWindow::deleteSelectedPhotosFromDisk);
 
     connect(trayStarBtn_, &QPushButton::clicked, this, [this]() { setSelectedStarred(true); });
     connect(trayUnstarBtn_, &QPushButton::clicked, this, [this]() { setSelectedStarred(false); });
+    connect(trayCopyBtn_, &QPushButton::clicked, this, &MainWindow::copySelectedPhotoToClipboard);
+    connect(trayDeleteDiskBtn_, &QPushButton::clicked, this, &MainWindow::deleteSelectedPhotosFromDisk);
+    connect(trayRemoveFromPersonBtn_, &QPushButton::clicked, this, [this]() {
+        QList<qint64> ids;
+        for (QListWidgetItem* it : photoGrid_->selectedItems()) {
+            const int r = photoGrid_->row(it);
+            if (r >= 0 && r < currentPhotos_.size()) ids.append(currentPhotos_[r].id);
+        }
+        removePhotosFromCurrentPerson(ids);
+    });
+    connect(trayCreateNewPersonBtn_, &QPushButton::clicked, this, [this]() {
+        QList<qint64> ids;
+        for (QListWidgetItem* it : photoGrid_->selectedItems()) {
+            const int r = photoGrid_->row(it);
+            if (r >= 0 && r < currentPhotos_.size()) ids.append(currentPhotos_[r].id);
+        }
+        movePhotosToNewPerson(ids);
+    });
+    connect(trayMovePersonBtn_, &QPushButton::clicked, this, [this]() {
+        QList<qint64> ids;
+        for (QListWidgetItem* it : photoGrid_->selectedItems()) {
+            const int r = photoGrid_->row(it);
+            if (r >= 0 && r < currentPhotos_.size()) ids.append(currentPhotos_[r].id);
+        }
+        showMovePhotosToPersonMenu(ids, trayMovePersonBtn_->mapToGlobal(QPoint(0, 0)));
+    });
     connect(trayAddToAlbumBtn_, &QPushButton::clicked, this, &MainWindow::onAddSelectedToAlbum);
+    connect(trayRemoveFromAlbumBtn_, &QPushButton::clicked, this, &MainWindow::removeSelectedFromCurrentAlbum);
     connect(openSelectedBtn_, &QPushButton::clicked, this, [this]() {
         const auto sel = photoGrid_->selectedItems();
         if (!sel.isEmpty()) {
@@ -2200,16 +3242,24 @@ void MainWindow::setupUi() {
                 db_->setEdits(editingRecord_.filePath, editingRecord_.edits);
             }
         }
+        setStraightenPanelVisible(false);
         setCropEditingEnabled(false, false);
+        editorCanvas_->setRegionMode(false, 0.25, 0.25, 0.75, 0.75);
         editorCanvas_->setLiveTextLayer(nullptr);
         editorCanvas_->setEyedropperMode(false);
         eyedropperBtn_->setChecked(false);
+        releaseEditorResourcesOnExit();
         mainStack_->setCurrentIndex(0);
         reloadSidebar();
         reloadPhotoGrid();
     });
     connect(edPrevBtn_, &QPushButton::clicked, this, [this]() { openRelativePhotoInEditor(-1); });
     connect(edNextBtn_, &QPushButton::clicked, this, [this]() { openRelativePhotoInEditor(1); });
+    connect(editorFilmstrip_->horizontalScrollBar(), &QScrollBar::valueChanged, this, [this]() {
+        if (filmstripThumbTimer_ && !filmstripThumbTimer_->isActive()) {
+            filmstripThumbTimer_->start();
+        }
+    });
     connect(editorFilmstrip_, &QListWidget::currentRowChanged, this, [this](int row) {
         if (row >= 0 && row < currentPhotos_.size() &&
             currentPhotos_[row].filePath != editingRecord_.filePath) {
@@ -2277,10 +3327,23 @@ void MainWindow::setupUi() {
     });
 
     connect(undoBtn_, &QPushButton::clicked, this, &MainWindow::undoLastEdit);
+    connect(redoBtn_, &QPushButton::clicked, this, &MainWindow::redoLastEdit);
     auto* undoShortcut = new QShortcut(QKeySequence::Undo, this);
     connect(undoShortcut, &QShortcut::activated, this, [this]() {
         if (mainStack_->currentIndex() == 1) {
             undoLastEdit();
+        }
+    });
+    auto* redoShortcut = new QShortcut(QKeySequence::Redo, this);
+    connect(redoShortcut, &QShortcut::activated, this, [this]() {
+        if (mainStack_->currentIndex() == 1) {
+            redoLastEdit();
+        }
+    });
+    auto* redoAltShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Z), this);
+    connect(redoAltShortcut, &QShortcut::activated, this, [this]() {
+        if (mainStack_->currentIndex() == 1) {
+            redoLastEdit();
         }
     });
 
@@ -2294,8 +3357,9 @@ void MainWindow::setupUi() {
             editorCompareBtn_->setChecked(false);
         }
         compareOriginal_ = false;
-        if (basicAdjustWidget_) basicAdjustWidget_->setVisible(false);
+        setStraightenPanelVisible(false);
         setCropEditingEnabled(false, true);
+        editorCanvas_->setRegionMode(false, 0.25, 0.25, 0.75, 0.75);
         editorCanvas_->setLiveTextLayer(nullptr);
         syncEditorSliders();
         populateEffectStackList();
@@ -2322,9 +3386,12 @@ void MainWindow::setupUi() {
         this->setFocus();
     });
 
-    // Interactive Crop & Zero-Lag Free-Text Drag callbacks
+    // Interactive Crop, Pixelate Region & Zero-Lag Free-Text Drag callbacks
     connect(editorCanvas_, &EditorCanvasWidget::cropRectAdjusted, this, [this](double l, double t, double r, double b) {
+        if (cropWidthEdit_ && cropWidthEdit_->hasFocus()) cropWidthEdit_->clearFocus();
+        if (cropHeightEdit_ && cropHeightEdit_->hasFocus()) cropHeightEdit_->clearFocus();
         pushUndoState();
+        cropSpinUndoArmed_ = false;
         editingRecord_.edits.cropLeft = l;
         editingRecord_.edits.cropTop = t;
         editingRecord_.edits.cropRight = r;
@@ -2333,9 +3400,27 @@ void MainWindow::setupUi() {
         const double w = std::max(0.05, r - l);
         editingRecord_.edits.cropZoom = std::clamp(qRound((1.0 / w - 1.0) * 100.0), 0, 300);
         syncEditorSliders();
-        updateCropReadout();
+        updateCropReadout(true);
         populateEffectStackList();
         db_->setEdits(editingRecord_.filePath, editingRecord_.edits);
+    });
+    connect(editorCanvas_, &EditorCanvasWidget::regionDragStarted, this, &MainWindow::pushUndoState);
+    connect(editorCanvas_, &EditorCanvasWidget::regionRectAdjusted, this, [this](double l, double t, double r, double b, bool finalCommit) {
+        const int idx = selectedEffectLayerIndex();
+        if (idx >= 0 && editingRecord_.edits.effectLayers[idx].preset == EffectPreset::Pixelate) {
+            editingRecord_.edits.effectLayers[idx].regionEnabled = true;
+            editingRecord_.edits.effectLayers[idx].regionL = l;
+            editingRecord_.edits.effectLayers[idx].regionT = t;
+            editingRecord_.edits.effectLayers[idx].regionR = r;
+            editingRecord_.edits.effectLayers[idx].regionB = b;
+            if (finalCommit) {
+                if (previewCoalesceTimer_) previewCoalesceTimer_->stop();
+                dragPreviewActive_ = false;
+                saveEditorEdits();
+            } else {
+                scheduleLivePreview();
+            }
+        }
     });
     connect(editorCanvas_, &EditorCanvasWidget::textPositionDragStarted, this, &MainWindow::pushUndoState);
     connect(editorCanvas_, &EditorCanvasWidget::textPositionCommitted, this, [this](double nx, double ny) {
@@ -2348,11 +3433,13 @@ void MainWindow::setupUi() {
     });
 
     auto applyCropAction = [this]() {
+        applyManualCropDimensions(true);
         setCropEditingEnabled(false, true);
         this->setFocus();
     };
     auto resetCropAction = [this]() {
         pushUndoState();
+        cropSpinUndoArmed_ = false;
         editingRecord_.edits.cropLeft = 0.0;
         editingRecord_.edits.cropTop = 0.0;
         editingRecord_.edits.cropRight = 1.0;
@@ -2361,7 +3448,7 @@ void MainWindow::setupUi() {
         editingRecord_.edits.cropEnabled = true;
         editorCanvas_->setCropMode(true, 0.0, 0.0, 1.0, 1.0);
         syncEditorSliders();
-        updateCropReadout();
+        updateCropReadout(true);
         populateEffectStackList();
         saveEditorEdits();
     };
@@ -2370,6 +3457,26 @@ void MainWindow::setupUi() {
     connect(resetCropBtn_, &QPushButton::clicked, this, resetCropAction);
     connect(canvasResetCropBtn_, &QPushButton::clicked, this, resetCropAction);
     connect(canvasCloseCropBtn_, &QPushButton::clicked, this, applyCropAction);
+    connect(cropWidthEdit_, &QLineEdit::textEdited, this, [this](const QString&) {
+        applyManualCropDimensions(false);
+    });
+    connect(cropHeightEdit_, &QLineEdit::textEdited, this, [this](const QString&) {
+        applyManualCropDimensions(false);
+    });
+    connect(cropWidthEdit_, &QLineEdit::returnPressed, this, [this]() {
+        applyManualCropDimensions(true);
+        if (editorCanvas_) editorCanvas_->setFocus();
+    });
+    connect(cropHeightEdit_, &QLineEdit::returnPressed, this, [this]() {
+        applyManualCropDimensions(true);
+        if (editorCanvas_) editorCanvas_->setFocus();
+    });
+    connect(cropWidthEdit_, &QLineEdit::editingFinished, this, [this]() {
+        applyManualCropDimensions(true);
+    });
+    connect(cropHeightEdit_, &QLineEdit::editingFinished, this, [this]() {
+        applyManualCropDimensions(true);
+    });
 
     // Neutral White Balance Eyedropper & AutoBalance layer
     connect(eyedropperBtn_, &QPushButton::toggled, this, [this](bool on) {
@@ -2433,26 +3540,19 @@ void MainWindow::setupUi() {
     connect(basicTilesList_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
         const int action = basicTilesList_->row(item);
         if (action == 0) { // Кадрирование
+            setStraightenPanelVisible(false);
             setCropEditingEnabled(!editorCanvas_->isCropMode(), false);
             return;
         }
-        if (action == 1) { // Выравнивание -> раскрывает/скрывает ползунки горизонта, приближения и резкости
+        if (editorCanvas_ && editorCanvas_->isCropMode() && action != 7) {
+            setCropEditingEnabled(false, false);
+        }
+        if (action == 1) { // Выравнивание -> раскрывает/скрывает ползунки горизонта и сетку
             const bool nextShow = basicAdjustWidget_ ? !basicAdjustWidget_->isVisible() : false;
-            if (basicAdjustWidget_) {
-                basicAdjustWidget_->setVisible(nextShow);
-            }
-            const bool hasAngle = !qFuzzyIsNull(editingRecord_.edits.straightenDeg);
-            editorCanvas_->setShowGrid(nextShow || hasAngle);
-            if (nextShow && !hasAngle) {
-                QTimer::singleShot(2200, editorCanvas_, [this]() {
-                    if (editorCanvas_ && qFuzzyIsNull(editingRecord_.edits.straightenDeg)) {
-                        editorCanvas_->setShowGrid(false);
-                    }
-                });
-            }
-            updateLeftTabsHeight();
+            setStraightenPanelVisible(nextShow);
             return;
         }
+        setStraightenPanelVisible(false);
         if (action == 6) { // Текст -> stackable, free-draggable TextOverlay layer (always adds new layer!)
             addNewTextLayer();
             return;
@@ -2476,8 +3576,9 @@ void MainWindow::setupUi() {
                 pushUndoState();
                 editingRecord_.edits = PhotoEdits{};
                 selectedLayerId_.clear();
-                if (basicAdjustWidget_) basicAdjustWidget_->setVisible(false);
+                setStraightenPanelVisible(false);
                 setCropEditingEnabled(false, true);
+                editorCanvas_->setRegionMode(false, 0.25, 0.25, 0.75, 0.75);
                 editorCanvas_->setLiveTextLayer(nullptr);
                 populateEffectStackList();
                 updateActiveEffectControls();
@@ -2520,7 +3621,7 @@ void MainWindow::setupUi() {
 
     bindRow(straightenRow_, [this](int v) {
         editingRecord_.edits.straightenDeg = v;
-        editorCanvas_->setShowGrid(v != 0);
+        editorCanvas_->setShowGrid(basicAdjustWidget_ && basicAdjustWidget_->isVisible());
     }, false);
 
     bindRow(brightnessRow_, [this](int v) { editingRecord_.edits.brightness = v; }, true);
@@ -2583,6 +3684,37 @@ void MainWindow::setupUi() {
             }
         }
     });
+    connect(pixelateRegionToggleBtn_, &QPushButton::toggled, this, [this](bool on) {
+        const int idx = selectedEffectLayerIndex();
+        if (idx < 0 || editingRecord_.edits.effectLayers[idx].preset != EffectPreset::Pixelate) return;
+        pushUndoState();
+        EffectLayer& layer = editingRecord_.edits.effectLayers[idx];
+        layer.regionEnabled = on;
+        if (on && (layer.regionR - layer.regionL < 0.02 || layer.regionB - layer.regionT < 0.02)) {
+            layer.regionL = 0.25;
+            layer.regionT = 0.25;
+            layer.regionR = 0.75;
+            layer.regionB = 0.75;
+        }
+        if (pixelateRegionResetBtn_) pixelateRegionResetBtn_->setEnabled(on);
+        editorCanvas_->setRegionMode(on && !compareOriginal_ && !editorCanvas_->isCropMode(),
+                                     layer.regionL, layer.regionT, layer.regionR, layer.regionB);
+        saveEditorEdits();
+    });
+    connect(pixelateRegionResetBtn_, &QPushButton::clicked, this, [this]() {
+        const int idx = selectedEffectLayerIndex();
+        if (idx < 0 || editingRecord_.edits.effectLayers[idx].preset != EffectPreset::Pixelate) return;
+        pushUndoState();
+        editingRecord_.edits.effectLayers[idx].regionEnabled = false;
+        {
+            const QSignalBlocker b(pixelateRegionToggleBtn_);
+            if (pixelateRegionToggleBtn_) pixelateRegionToggleBtn_->setChecked(false);
+        }
+        if (pixelateRegionResetBtn_) pixelateRegionResetBtn_->setEnabled(false);
+        editorCanvas_->setRegionMode(false, 0.25, 0.25, 0.75, 0.75);
+        saveEditorEdits();
+    });
+
     connect(textColorBtn_, &QPushButton::clicked, this, [this]() {
         const int idx = selectedEffectLayerIndex();
         if (idx < 0 || editingRecord_.edits.effectLayers[idx].preset != EffectPreset::TextOverlay) return;
@@ -2722,6 +3854,7 @@ void MainWindow::setupUi() {
         const QString id = item->data(Qt::UserRole).toString();
         if (id.isEmpty()) {
             selectedLayerId_.clear();
+            setStraightenPanelVisible(false);
             edTabs_->setCurrentIndex(0);
             updateActiveEffectControls();
             populateEffectStackList();
@@ -2734,6 +3867,7 @@ void MainWindow::setupUi() {
         }
         if (id == QStringLiteral("__lightcolor__")) {
             selectedLayerId_ = id;
+            setStraightenPanelVisible(false);
             edTabs_->setCurrentIndex(1);
             updateActiveEffectControls();
             populateEffectStackList();
@@ -2746,6 +3880,7 @@ void MainWindow::setupUi() {
         }
         if (id == QStringLiteral("__crop__")) {
             selectedLayerId_ = id;
+            setStraightenPanelVisible(false);
             edTabs_->setCurrentIndex(0);
             updateActiveEffectControls();
             populateEffectStackList();
@@ -2755,7 +3890,7 @@ void MainWindow::setupUi() {
         if (id == QStringLiteral("__basic__")) {
             selectedLayerId_ = id;
             edTabs_->setCurrentIndex(0);
-            if (basicAdjustWidget_) basicAdjustWidget_->setVisible(true);
+            setStraightenPanelVisible(true);
             updateActiveEffectControls();
             populateEffectStackList();
             if (editorCanvas_->isCropMode()) {
@@ -2765,6 +3900,7 @@ void MainWindow::setupUi() {
             }
             return;
         }
+        setStraightenPanelVisible(false);
         selectEffectLayerById(id);
     });
     connect(effectStackList_, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) {
@@ -2863,9 +3999,38 @@ void MainWindow::updateThemeIcons() {
     if (edPrevBtn_) edPrevBtn_->setIcon(makeUiIcon(UiIconKind::ChevronLeft, iconCol, 16));
     if (edNextBtn_) edNextBtn_->setIcon(makeUiIcon(UiIconKind::ChevronRight, iconCol, 16));
     if (undoBtn_) undoBtn_->setIcon(makeUiIcon(UiIconKind::Undo, iconCol, 16));
-    if (rotLeftBtn_) rotLeftBtn_->setIcon(makeUiIcon(UiIconKind::RotateLeft, iconCol, 16));
-    if (rotRightBtn_) rotRightBtn_->setIcon(makeUiIcon(UiIconKind::RotateRight, iconCol, 16));
+    if (redoBtn_) redoBtn_->setIcon(makeUiIcon(UiIconKind::Redo, iconCol, 16));
+    if (ccIconLbl_) ccIconLbl_->setPixmap(makeUiIcon(UiIconKind::Crop, QColor(0xE9, 0xD5, 0xFF), 16).pixmap(16, 16));
+    if (rotLeftBtn_) rotLeftBtn_->setIcon(makeUiIcon(UiIconKind::RotateLeft, dark ? QColor(0xE9, 0xD5, 0xFF) : QColor(0x6B, 0x21, 0xA8), 16));
+    if (rotRightBtn_) rotRightBtn_->setIcon(makeUiIcon(UiIconKind::RotateRight, dark ? QColor(0xE9, 0xD5, 0xFF) : QColor(0x6B, 0x21, 0xA8), 16));
     if (copyMetaBtn_) copyMetaBtn_->setIcon(makeUiIcon(UiIconKind::Copy, iconCol, 15));
+    if (edCopyPhotoBtn_) edCopyPhotoBtn_->setIcon(makeUiIcon(UiIconKind::Copy, Qt::white, 15));
+    if (trayCopyBtn_) trayCopyBtn_->setIcon(makeUiIcon(UiIconKind::Copy, dark ? QColor(0xE9, 0xD5, 0xFF) : QColor(0x6B, 0x21, 0xA8), 15));
+    if (trayDeleteDiskBtn_) trayDeleteDiskBtn_->setIcon(makeUiIcon(UiIconKind::Trash, dark ? QColor(0xFD, 0xA4, 0xAF) : QColor(0xBE, 0x12, 0x3C), 15));
+    if (edRevealBtn_) {
+        edRevealBtn_->setIcon(makeUiIcon(UiIconKind::Folder,
+                                         dark ? QColor(0xE9, 0xD5, 0xFF) : QColor(0x6B, 0x21, 0xA8), 15));
+    }
+    if (personMergeBtn_) {
+        personMergeBtn_->setIcon(makeUiIcon(UiIconKind::Merge,
+                                            dark ? QColor(0xE9, 0xD5, 0xFF) : QColor(0x6B, 0x21, 0xA8), 15));
+    }
+    if (trayRemoveFromPersonBtn_) {
+        trayRemoveFromPersonBtn_->setIcon(makeUiIcon(UiIconKind::Trash,
+                                                     dark ? QColor(0xFD, 0xA4, 0xAF) : QColor(0xBE, 0x12, 0x3C), 14));
+    }
+    if (trayRemoveFromAlbumBtn_) {
+        trayRemoveFromAlbumBtn_->setIcon(makeUiIcon(UiIconKind::Trash,
+                                                    dark ? QColor(0xFD, 0xA4, 0xAF) : QColor(0xBE, 0x12, 0x3C), 14));
+    }
+    if (trayCreateNewPersonBtn_) {
+        trayCreateNewPersonBtn_->setIcon(makeUiIcon(UiIconKind::Plus,
+                                                    dark ? QColor(0xE9, 0xD5, 0xFF) : QColor(0x6B, 0x21, 0xA8), 14));
+    }
+    if (trayMovePersonBtn_) {
+        trayMovePersonBtn_->setIcon(makeUiIcon(UiIconKind::Merge,
+                                               dark ? QColor(0xE9, 0xD5, 0xFF) : QColor(0x6B, 0x21, 0xA8), 14));
+    }
     if (stripMetaBtn_) {
         stripMetaBtn_->setIcon(makeUiIcon(UiIconKind::Trash,
                                           stripMetadataOnExport_ ? Qt::white : (dark ? QColor(0xFD, 0xA4, 0xAF) : QColor(0xBE, 0x12, 0x3C)),
@@ -2885,8 +4050,11 @@ void MainWindow::applyTheme() {
         setStyleSheet(QStringLiteral(
             "QMainWindow { background-color: #111318; color: #F1F5F9; }"
             "QWidget { color: #E2E8F0; }"
-            "QWidget#topBar, QWidget#edTop, QWidget#trayBar, QWidget#edBottomBar { background-color: #181A22; border-bottom: 1px solid #2A2E3B; }"
-            "QWidget#trayBar, QWidget#edBottomBar { border-bottom: none; border-top: 1px solid #2A2E3B; }"
+            "QWidget#topBar, QWidget#edTop, QWidget#trayBar, QWidget#edBottomBar, QWidget#personBanner { background-color: #181A22; border-bottom: 1px solid #2A2E3B; }"
+            "QWidget#trayBar { border-bottom: none; border-top: 1px solid #2A2E3B; }"
+            "QWidget#trayPersonRow { background-color: #211936; border-bottom: 1px solid #3B275C; }"
+            "QWidget#trayAlbumRow { background-color: #151720; border-top: 1px solid #252936; }"
+            "QWidget#edBottomBar { border-bottom: none; border-top: 1px solid #3B275C; }"
             "QWidget#edLeftPane { background-color: #181A22; border-right: 1px solid #2A2E3B; }"
             "QWidget#edRightPane { background-color: #181A22; border-left: 1px solid #2A2E3B; }"
             "QWidget#tabInner, QWidget#rightInner { background-color: #181A22; }"
@@ -2921,7 +4089,8 @@ void MainWindow::applyTheme() {
             "QLabel { color: #E2E8F0; background: transparent; }"
             "QComboBox { background-color: #232634; color: #F8FAFC; border: 1px solid #303546; border-radius: 8px; padding: 5px 10px; font-size: 12px; }"
             "QComboBox:hover { border-color: #A855F7; }"
-            "QComboBox QAbstractItemView { background-color: #1E212B; color: #F8FAFC; selection-background-color: #A855F7; selection-color: #FFFFFF; border: 1px solid #303546; }"
+            "QComboBox QAbstractItemView { background-color: #1E212B; color: #F8FAFC; selection-background-color: #A855F7; selection-color: #FFFFFF; border: 1px solid #4C1D95; border-radius: 8px; padding: 4px; outline: 0; }"
+            "QComboBox QAbstractItemView::item { padding: 6px 10px; border-radius: 6px; }"
             "QTabWidget#edTabs::pane { border: none; border-top: 1px solid #2A2E3B; background-color: #181A22; }"
             "QTabWidget#edTabs::tab-bar { alignment: left; }"
             "QTabBar { background-color: #14161D; border: none; }"
@@ -2939,11 +4108,12 @@ void MainWindow::applyTheme() {
         emptyTitle_->setStyleSheet(QStringLiteral("font-size: 17px; font-weight: 700; color: #F8FAFC;"));
         emptyDesc_->setStyleSheet(QStringLiteral("font-size: 13px; color: #94A3B8;"));
         trayInfoLabel_->setStyleSheet(QStringLiteral("font-weight: 700; font-size: 13px; color: #F8FAFC;"));
+        if (trayPersonRowLabel_) trayPersonRowLabel_->setStyleSheet(QStringLiteral("font-weight: 700; font-size: 12px; color: #E9D5FF;"));
         albumLbl_->setStyleSheet(QStringLiteral("font-size: 12px; color: #94A3B8;"));
         cropHint_->setStyleSheet(QStringLiteral("font-size: 11px; color: #E9D5FF; font-weight: 600;"));
         activeEffectTitle_->setStyleSheet(QStringLiteral("font-weight: 700; font-size: 12px; color: #C084FC;"));
         textDragHint_->setStyleSheet(QStringLiteral("font-size: 11px; color: #C084FC; font-weight: 600;"));
-        editorMetaStatus_->setStyleSheet(QStringLiteral("font-size: 12px; color: #94A3B8;"));
+        editorMetaStatus_->setStyleSheet(QStringLiteral("font-size: 12px; font-weight: 600; color: #CBD5E1;"));
         stackHeader_->setStyleSheet(QStringLiteral("font-weight: 700; font-size: 12px; color: #F8FAFC;"));
         stackHint_->setStyleSheet(QStringLiteral("font-size: 11px; color: #94A3B8;"));
         histTitle_->setStyleSheet(QStringLiteral("font-weight: 700; font-size: 12px; color: #F8FAFC;"));
@@ -2954,8 +4124,11 @@ void MainWindow::applyTheme() {
         setStyleSheet(QStringLiteral(
             "QMainWindow { background-color: #F1F5F9; color: #0F172A; }"
             "QWidget { color: #0F172A; }"
-            "QWidget#topBar, QWidget#edTop, QWidget#trayBar, QWidget#edBottomBar { background-color: #FFFFFF; border-bottom: 1px solid #E2E8F0; }"
-            "QWidget#trayBar, QWidget#edBottomBar { border-bottom: none; border-top: 1px solid #E2E8F0; }"
+            "QWidget#topBar, QWidget#edTop, QWidget#trayBar, QWidget#edBottomBar, QWidget#personBanner { background-color: #FFFFFF; border-bottom: 1px solid #E2E8F0; }"
+            "QWidget#trayBar { border-bottom: none; border-top: 1px solid #E2E8F0; }"
+            "QWidget#trayPersonRow { background-color: #FAF5FF; border-bottom: 1px solid #E9D5FF; }"
+            "QWidget#trayAlbumRow { background-color: #F8FAFC; border-top: 1px solid #E2E8F0; }"
+            "QWidget#edBottomBar { border-bottom: none; border-top: 1px solid #E9D5FF; }"
             "QWidget#edLeftPane { background-color: #FFFFFF; border-right: 1px solid #E2E8F0; }"
             "QWidget#edRightPane { background-color: #FFFFFF; border-left: 1px solid #E2E8F0; }"
             "QWidget#tabInner, QWidget#rightInner { background-color: #FFFFFF; }"
@@ -2994,7 +4167,8 @@ void MainWindow::applyTheme() {
             "QLabel { color: #1E293B; background: transparent; }"
             "QComboBox { background-color: #F1F5F9; color: #0F172A; border: 1.5px solid transparent; border-radius: 8px; padding: 5px 10px; font-size: 12px; }"
             "QComboBox:hover { background-color: #F3E8FF; border-color: #D8B4FE; }"
-            "QComboBox QAbstractItemView { background-color: #FFFFFF; color: #0F172A; selection-background-color: #A855F7; selection-color: #FFFFFF; border: 1px solid #E2E8F0; }"
+            "QComboBox QAbstractItemView { background-color: #FFFFFF; color: #0F172A; selection-background-color: #A855F7; selection-color: #FFFFFF; border: 1px solid #D8B4FE; border-radius: 8px; padding: 4px; outline: 0; }"
+            "QComboBox QAbstractItemView::item { padding: 6px 10px; border-radius: 6px; }"
             "QTabWidget#edTabs::pane { border: none; border-top: 1px solid #E2E8F0; background-color: #FFFFFF; }"
             "QTabWidget#edTabs::tab-bar { alignment: left; }"
             "QTabBar { background-color: #F8FAFC; border: none; }"
@@ -3012,11 +4186,12 @@ void MainWindow::applyTheme() {
         emptyTitle_->setStyleSheet(QStringLiteral("font-size: 17px; font-weight: 700; color: #0F172A;"));
         emptyDesc_->setStyleSheet(QStringLiteral("font-size: 13px; color: #64748B;"));
         trayInfoLabel_->setStyleSheet(QStringLiteral("font-weight: 700; font-size: 13px; color: #0F172A;"));
+        if (trayPersonRowLabel_) trayPersonRowLabel_->setStyleSheet(QStringLiteral("font-weight: 700; font-size: 12px; color: #6B21A8;"));
         albumLbl_->setStyleSheet(QStringLiteral("font-size: 12px; color: #64748B;"));
         cropHint_->setStyleSheet(QStringLiteral("font-size: 11px; color: #7E22CE; font-weight: 600;"));
         activeEffectTitle_->setStyleSheet(QStringLiteral("font-weight: 700; font-size: 12px; color: #7E22CE;"));
         textDragHint_->setStyleSheet(QStringLiteral("font-size: 11px; color: #7E22CE; font-weight: 600;"));
-        editorMetaStatus_->setStyleSheet(QStringLiteral("font-size: 12px; color: #64748B;"));
+        editorMetaStatus_->setStyleSheet(QStringLiteral("font-size: 12px; font-weight: 600; color: #475569;"));
         stackHeader_->setStyleSheet(QStringLiteral("font-weight: 700; font-size: 12px; color: #0F172A;"));
         stackHint_->setStyleSheet(QStringLiteral("font-size: 11px; color: #64748B;"));
         histTitle_->setStyleSheet(QStringLiteral("font-weight: 700; font-size: 12px; color: #0F172A;"));
@@ -3037,6 +4212,7 @@ void MainWindow::applyTheme() {
         if (r) r->refreshTheme();
     }
     if (histogramWidget_) histogramWidget_->update();
+    if (sidebarList_ && sidebarList_->viewport()) sidebarList_->viewport()->update();
     if (photoGrid_ && photoGrid_->viewport()) photoGrid_->viewport()->update();
     if (editorFilmstrip_ && editorFilmstrip_->viewport()) editorFilmstrip_->viewport()->update();
     for (QPushButton* b : findChildren<QPushButton*>()) {
@@ -3053,8 +4229,14 @@ void MainWindow::retranslateUi() {
     assocBtn_->setText(trUi(QStringLiteral("Ассоциации Windows"), QStringLiteral("Windows Associations")));
     libSettingsBtn_->setToolTip(trUi(QStringLiteral("Настройки темы и языка"), QStringLiteral("Theme & Language Settings")));
 
-    searchEdit_->setPlaceholderText(trUi(QStringLiteral("Поиск по имени, подписи, камере..."),
-                                         QStringLiteral("Search by name, caption, camera...")));
+    searchEdit_->setPlaceholderText(trUi(QStringLiteral("Поиск по имени, подписи, людям, камере..."),
+                                         QStringLiteral("Search by name, caption, people, camera...")));
+    personNameEdit_->setPlaceholderText(trUi(QStringLiteral("Введите имя человека..."),
+                                             QStringLiteral("Enter person name...")));
+    personSaveBtn_->setText(trUi(QStringLiteral("Сохранить имя"), QStringLiteral("Save Name")));
+    personMergeBtn_->setText(trUi(QStringLiteral("Объединить с..."), QStringLiteral("Merge with...")));
+    personManageBtn_->setText(trUi(QStringLiteral("Все лица"), QStringLiteral("All People")));
+    personHideBtn_->setText(trUi(QStringLiteral("Скрыть"), QStringLiteral("Hide")));
     starredFilterBtn_->setText(trUi(QStringLiteral("Избранное"), QStringLiteral("Favorites")));
     starredFilterBtn_->setToolTip(trUi(QStringLiteral("Показать только фотографии со звёздочкой"),
                                        QStringLiteral("Show only starred photos")));
@@ -3073,11 +4255,34 @@ void MainWindow::retranslateUi() {
                                  QString("Selected: %1").arg(photoGrid_->selectedItems().size())));
     trayStarBtn_->setText(trUi(QStringLiteral("В избранное"), QStringLiteral("Favorite")));
     trayUnstarBtn_->setText(trUi(QStringLiteral("Снять отметку"), QStringLiteral("Unfavorite")));
+    trayCopyBtn_->setText(trUi(QStringLiteral("Копировать"), QStringLiteral("Copy")));
+    trayCopyBtn_->setToolTip(trUi(QStringLiteral("Копировать выбранные фото в буфер обмена (Ctrl+C)"),
+                                  QStringLiteral("Copy selected photos to clipboard (Ctrl+C)")));
+    trayDeleteDiskBtn_->setText(trUi(QStringLiteral("Удалить с диска"), QStringLiteral("Delete")));
+    trayDeleteDiskBtn_->setToolTip(trUi(QStringLiteral("Полностью удалить выбранные файлы с диска (Del)"),
+                                        QStringLiteral("Permanently delete selected files from disk (Del)")));
+    trayPersonRowLabel_->setText(trUi(QStringLiteral("Лица в подборке:"), QStringLiteral("Faces:")));
+    trayRemoveFromPersonBtn_->setText(trUi(QStringLiteral("Убрать из пака"), QStringLiteral("Remove from Pack")));
+    trayRemoveFromPersonBtn_->setToolTip(trUi(QStringLiteral("Это не он — убрать выбранные фото из подборки этого человека (файлы на диске останутся)"),
+                                              QStringLiteral("Wrong person — remove selected photos from this pack (files on disk remain)")));
+    trayCreateNewPersonBtn_->setText(trUi(QStringLiteral("Выделить отдельно"), QStringLiteral("Split Person")));
+    trayCreateNewPersonBtn_->setToolTip(trUi(QStringLiteral("Выделить выбранные фото в отдельный новый пак человека"),
+                                             QStringLiteral("Create a separate person pack for the selected photos")));
+    trayMovePersonBtn_->setText(trUi(QStringLiteral("Переместить к человеку..."), QStringLiteral("Move to Person...")));
+    trayMovePersonBtn_->setToolTip(trUi(QStringLiteral("Открыть окно выбора человека с поиском"),
+                                        QStringLiteral("Pick target person from a searchable window")));
     albumLbl_->setText(trUi(QStringLiteral("Альбом:"), QStringLiteral("Album:")));
     trayAddToAlbumBtn_->setText(trUi(QStringLiteral("Добавить в альбом"), QStringLiteral("Add to Album")));
-    trayNewAlbBtn_->setText(trUi(QStringLiteral("+ Альбом"), QStringLiteral("+ Album")));
-    openSelectedBtn_->setText(trUi(QStringLiteral("Открыть в редакторе"), QStringLiteral("Open in Editor")));
-    clearSelBtn_->setText(trUi(QStringLiteral("Снять выделение"), QStringLiteral("Clear Selection")));
+    trayRemoveFromAlbumBtn_->setText(trUi(QStringLiteral("Убрать из альбома"), QStringLiteral("Remove from Album")));
+    trayRemoveFromAlbumBtn_->setToolTip(trUi(QStringLiteral("Убрать выбранные фото из этого альбома (файлы останутся в библиотеке)"),
+                                             QStringLiteral("Remove selected photos from this album (keep in library)")));
+    trayNewAlbBtn_->setText(trUi(QStringLiteral("+ Новый альбом"), QStringLiteral("+ New Album")));
+    openSelectedBtn_->setText(trUi(QStringLiteral("В редактор"), QStringLiteral("Edit")));
+    openSelectedBtn_->setToolTip(trUi(QStringLiteral("Открыть выбранное фото в редакторе"),
+                                      QStringLiteral("Open selected photo in Editor")));
+    clearSelBtn_->setText(trUi(QStringLiteral("Снять выбор"), QStringLiteral("Clear")));
+    clearSelBtn_->setToolTip(trUi(QStringLiteral("Снять выделение со всех фото"),
+                                  QStringLiteral("Clear photo selection")));
 
     backBtn_->setText(trUi(QStringLiteral("Назад в библиотеку"), QStringLiteral("Back to Library")));
     editorCompareBtn_->setText(trUi(QStringLiteral("До / После"), QStringLiteral("Before / After")));
@@ -3092,13 +4297,16 @@ void MainWindow::retranslateUi() {
     undoBtn_->setText(trUi(QStringLiteral("Отменить"), QStringLiteral("Undo")));
     undoBtn_->setToolTip(trUi(QStringLiteral("Отменить последнее изменение (Ctrl+Z)"),
                               QStringLiteral("Undo last change (Ctrl+Z)")));
+    redoBtn_->setText(trUi(QStringLiteral("Повторить"), QStringLiteral("Redo")));
+    redoBtn_->setToolTip(trUi(QStringLiteral("Вернуть отменённое изменение (Ctrl+Y / Ctrl+Shift+Z)"),
+                              QStringLiteral("Redo undone change (Ctrl+Y / Ctrl+Shift+Z)")));
     resetEditsBtn_->setText(trUi(QStringLiteral("Сбросить всё"), QStringLiteral("Reset All")));
     edRightToggleBtn_->setText(trUi(QStringLiteral("Слои"), QStringLiteral("Layers")));
     edRightToggleBtn_->setToolTip(trUi(QStringLiteral("Показать / скрыть правую панель слоёв и метаданных"),
                                        QStringLiteral("Show / hide right layers and metadata panel")));
     exportBtn_->setText(trUi(QStringLiteral("Экспорт"), QStringLiteral("Export")));
-    exportBtn_->setToolTip(trUi(QStringLiteral("Экспортировать изображение (PNG, JPG, GIF, WebP...)"),
-                                QStringLiteral("Export image (PNG, JPG, GIF, WebP...)")));
+    exportBtn_->setToolTip(trUi(QStringLiteral("Экспортировать изображение (PNG, JPG, GIF, WebP, ICO...)"),
+                                QStringLiteral("Export image (PNG, JPG, GIF, WebP, ICO...)")));
     edSettingsBtn_->setToolTip(trUi(QStringLiteral("Настройки темы и языка"), QStringLiteral("Theme & Language Settings")));
 
     edTabs_->setTabText(0, trUi(QStringLiteral("Базовые"), QStringLiteral("Basic")));
@@ -3137,10 +4345,17 @@ void MainWindow::retranslateUi() {
     textLayerSizeRow_->setTitle(trUi(QStringLiteral("Размер текста"), QStringLiteral("Text Size")));
     textColorBtn_->setText(trUi(QStringLiteral("Цвет текста"), QStringLiteral("Text Color")));
     addAnotherTextBtn_->setText(trUi(QStringLiteral("+ Добавить ещё текст"), QStringLiteral("+ Add Another Text")));
+    pixelateRegionToggleBtn_->setText(trUi(QStringLiteral("Выделить область на фото"), QStringLiteral("Select Area on Photo")));
+    pixelateRegionToggleBtn_->setToolTip(trUi(QStringLiteral("Пикселизировать только выбранный прямоугольник на фото вместо всего снимка"),
+                                                QStringLiteral("Pixelate only a selected rectangle on the photo instead of the whole image")));
+    pixelateRegionResetBtn_->setText(trUi(QStringLiteral("На всё фото"), QStringLiteral("Whole Photo")));
 
-    ccTitle_->setText(trUi(QStringLiteral("✂ Режим кадрирования — двигайте рамку мышью"),
-                           QStringLiteral("✂ Crop Mode — drag frame handles on the image")));
-    canvasApplyCropBtn_->setText(trUi(QStringLiteral("✓ Применить кадрирование"), QStringLiteral("✓ Apply Crop")));
+    ccTitle_->setText(trUi(QStringLiteral("Кадрирование"), QStringLiteral("Crop")));
+    cropWidthEdit_->setToolTip(trUi(QStringLiteral("Ширина кадра в пикселях — рамка обновляется сразу при вводе"),
+                                     QStringLiteral("Crop width in pixels — frame updates as you type")));
+    cropHeightEdit_->setToolTip(trUi(QStringLiteral("Высота кадра в пикселях — рамка обновляется сразу при вводе"),
+                                      QStringLiteral("Crop height in pixels — frame updates as you type")));
+    canvasApplyCropBtn_->setText(trUi(QStringLiteral("✓ Применить"), QStringLiteral("✓ Apply")));
     canvasResetCropBtn_->setText(trUi(QStringLiteral("Сбросить"), QStringLiteral("Reset")));
     canvasCloseCropBtn_->setText(trUi(QStringLiteral("Закрыть"), QStringLiteral("Close")));
     editorCaptionEdit_->setPlaceholderText(trUi(QStringLiteral("Создать подпись к фотографии..."),
@@ -3149,6 +4364,12 @@ void MainWindow::retranslateUi() {
     editorStarBtn_->setText(editingRecord_.starred
                                 ? trUi(QStringLiteral("В избранном"), QStringLiteral("Favorited"))
                                 : trUi(QStringLiteral("Избранное"), QStringLiteral("Favorite")));
+    edRevealBtn_->setText(trUi(QStringLiteral("Открыть папку"), QStringLiteral("Open Folder")));
+    edRevealBtn_->setToolTip(trUi(QStringLiteral("Открыть папку, где находится файл"),
+                                  QStringLiteral("Open folder containing this file")));
+    edCopyPhotoBtn_->setText(trUi(QStringLiteral("Копировать"), QStringLiteral("Copy")));
+    edCopyPhotoBtn_->setToolTip(trUi(QStringLiteral("Копировать изображение в буфер обмена (Ctrl+C)"),
+                                     QStringLiteral("Copy image to clipboard (Ctrl+C)")));
 
     stackHeader_->setText(trUi(QStringLiteral("Слои эффектов и коррекций"), QStringLiteral("Effects & Adjustments Stack")));
     stackHint_->setText(trUi(QStringLiteral("Галочка включает/выключает слой; клик открывает его параметры."),
@@ -3183,6 +4404,7 @@ void MainWindow::retranslateUi() {
     }
 
     reloadSidebar();
+    updatePersonBanner();
     if (!editingRecord_.filePath.isEmpty()) {
         populateEditorThumbnails();
         populateEffectStackList();
@@ -3233,7 +4455,7 @@ void MainWindow::reloadSidebar() {
                                      .arg(trUi(QStringLiteral("Все фотографии"), QStringLiteral("All Photos")))
                                      .arg(collStats.first);
         auto* allItem = new QListWidgetItem(
-            makeSidebarThumbIcon(QImage(), QColor(0xA8, 0x55, 0xF7), UiIconKind::AllPhotos),
+            makeSidebarThumbIcon(QPixmap(), QColor(0xA8, 0x55, 0xF7), UiIconKind::AllPhotos),
             allLabel);
         allItem->setData(Qt::UserRole, QStringLiteral("all"));
         allItem->setData(Qt::UserRole + 3, allLabel);
@@ -3244,7 +4466,7 @@ void MainWindow::reloadSidebar() {
                                       .arg(trUi(QStringLiteral("Избранное"), QStringLiteral("Favorites")))
                                       .arg(collStats.second);
         auto* starItem = new QListWidgetItem(
-            makeUnifiedStarIcon(true, 18),
+            makeSidebarStarIcon(),
             starLabel);
         starItem->setData(Qt::UserRole, QStringLiteral("starred"));
         starItem->setData(Qt::UserRole + 3, starLabel);
@@ -3253,34 +4475,46 @@ void MainWindow::reloadSidebar() {
 
         if (onlyStarredFilter_) {
             activeItem = starItem;
-        } else if (currentAlbumFilter_ == 0 && currentFolderFilter_.isEmpty()) {
+        } else if (currentAlbumFilter_ == 0 && currentPersonFilter_ == 0 && currentFolderFilter_.isEmpty()) {
             activeItem = allItem;
         }
     }
+
+    sidebarWantedCovers_.clear();
 
     const QList<AlbumRecord> albums = db_->listAlbums();
     addHeader(QStringLiteral("albums"),
               trUi(QStringLiteral("Альбомы"), QStringLiteral("Albums")),
               albums.size(), albumsCollapsed_);
     for (const AlbumRecord& alb : albums) {
-        trayAlbumCombo_->addItem(alb.name, alb.id);
+        const QIcon comboIcon = alb.iconKey.isEmpty()
+                                    ? makeUiIcon(UiIconKind::Album, QColor(0xA8, 0x55, 0xF7), 16)
+                                    : makeAlbumPresetIcon(alb.iconKey, 16, false, alb.iconColor);
+        trayAlbumCombo_->addItem(comboIcon, alb.name, alb.id);
         if (albumsCollapsed_) continue;
 
-        const QImage thumb = (!alb.previewFilePath.isEmpty() && thumbImageCache_.contains(alb.previewFilePath))
-                                 ? thumbImageCache_.value(alb.previewFilePath)
-                                 : QImage();
-        if (!alb.previewFilePath.isEmpty() && thumb.isNull()) {
-            enqueueThumbnail(alb.previewFilePath, false);
+        QPixmap thumb;
+        if (alb.iconKey.isEmpty() && !alb.previewFilePath.isEmpty()) {
+            sidebarWantedCovers_.insert(alb.previewFilePath);
+            thumb = sidebarCoverCache_.value(alb.previewFilePath);
+            if (thumb.isNull() && thumbPixmapCache_.contains(alb.previewFilePath)) {
+                thumb = thumbPixmapCache_.value(alb.previewFilePath);
+                updateSidebarCoverCache(alb.previewFilePath, thumb);
+            }
+            if (thumb.isNull()) {
+                enqueueThumbnail(alb.previewFilePath, false);
+            }
         }
         const QString albLabel = QString("%1 (%2)").arg(alb.name).arg(alb.photoCount);
         auto* item = new QListWidgetItem(
-            makeSidebarThumbIcon(thumb, QColor(0x7C, 0x3A, 0xED), UiIconKind::Album, alb.iconKey),
+            makeSidebarThumbIcon(thumb, QColor(0x7C, 0x3A, 0xED), UiIconKind::Album, alb.iconKey, alb.iconColor),
             albLabel);
         item->setData(Qt::UserRole, QStringLiteral("album"));
         item->setData(Qt::UserRole + 1, alb.id);
         item->setData(Qt::UserRole + 2, alb.previewFilePath);
         item->setData(Qt::UserRole + 3, albLabel);
         item->setData(Qt::UserRole + 4, alb.iconKey);
+        item->setData(Qt::UserRole + 5, alb.iconColor);
         item->setToolTip(albLabel);
         sidebarList_->addItem(item);
         if (currentAlbumFilter_ == alb.id) {
@@ -3303,11 +4537,17 @@ void MainWindow::reloadSidebar() {
               folders.size(), foldersCollapsed_);
     if (!foldersCollapsed_) {
         for (const FolderSummary& fld : folders) {
-            const QImage thumb = (!fld.previewFilePath.isEmpty() && thumbImageCache_.contains(fld.previewFilePath))
-                                     ? thumbImageCache_.value(fld.previewFilePath)
-                                     : QImage();
-            if (!fld.previewFilePath.isEmpty() && thumb.isNull()) {
-                enqueueThumbnail(fld.previewFilePath, false);
+            QPixmap thumb;
+            if (!fld.previewFilePath.isEmpty()) {
+                sidebarWantedCovers_.insert(fld.previewFilePath);
+                thumb = sidebarCoverCache_.value(fld.previewFilePath);
+                if (thumb.isNull() && thumbPixmapCache_.contains(fld.previewFilePath)) {
+                    thumb = thumbPixmapCache_.value(fld.previewFilePath);
+                    updateSidebarCoverCache(fld.previewFilePath, thumb);
+                }
+                if (thumb.isNull()) {
+                    enqueueThumbnail(fld.previewFilePath, false);
+                }
             }
             const QString fldLabel = QString("%1 (%2)").arg(fld.displayName).arg(fld.photoCount);
             auto* item = new QListWidgetItem(
@@ -3322,6 +4562,38 @@ void MainWindow::reloadSidebar() {
             if (!currentFolderFilter_.isEmpty() &&
                 QString::compare(currentFolderFilter_, fld.folderPath, Qt::CaseInsensitive) == 0) {
                 activeItem = item;
+            }
+        }
+    }
+
+    const QList<PersonRecord> people = db_->listPeople(false);
+    addHeader(QStringLiteral("people"),
+              trUi(QStringLiteral("Лица и люди"), QStringLiteral("People & Faces")),
+              people.size(), peopleCollapsed_);
+    if (!peopleCollapsed_) {
+        const QString allPeopleLbl = trUi(QString("Все лица (%1)").arg(people.size()),
+                                          QString("All Faces (%1)").arg(people.size()));
+        auto* allPItem = new QListWidgetItem(makeSidebarPeopleAllIcon(), allPeopleLbl);
+        allPItem->setData(Qt::UserRole, QStringLiteral("people_all"));
+        allPItem->setData(Qt::UserRole + 3, allPeopleLbl);
+        allPItem->setToolTip(trUi(QStringLiteral("Открыть каталог лиц: назвать людей, объединить и убрать лишнее"),
+                                  QStringLiteral("Open faces catalog: name people, merge or clean up")));
+        sidebarList_->addItem(allPItem);
+
+        for (const PersonRecord& pr : people) {
+            const QString dispName = pr.name.isEmpty()
+                                         ? trUi(QString("Неизвестный #%1").arg(pr.id), QString("Unknown #%1").arg(pr.id))
+                                         : pr.name;
+            const QString pLabel = QString("%1 (%2)").arg(dispName).arg(pr.photoCount);
+            auto* pItem = new QListWidgetItem(makeSidebarFaceIcon(pr.coverThumbPng), pLabel);
+            pItem->setData(Qt::UserRole, QStringLiteral("person"));
+            pItem->setData(Qt::UserRole + 1, pr.id);
+            pItem->setData(Qt::UserRole + 3, pLabel);
+            pItem->setData(Qt::UserRole + 4, pr.name);
+            pItem->setToolTip(pLabel);
+            sidebarList_->addItem(pItem);
+            if (currentPersonFilter_ == pr.id) {
+                activeItem = pItem;
             }
         }
     }
@@ -3341,42 +4613,103 @@ void MainWindow::updateSidebarCompactMode() {
     for (int i = 0; i < sidebarList_->count(); ++i) {
         QListWidgetItem* item = sidebarList_->item(i);
         if (!item) continue;
-        const QString kind = item->data(Qt::UserRole).toString();
         const QString fullText = item->data(Qt::UserRole + 3).toString();
-        if (kind == QStringLiteral("section")) {
-            item->setText(compact ? QStringLiteral("•••") : fullText);
-            item->setTextAlignment(compact ? Qt::AlignCenter : (Qt::AlignLeft | Qt::AlignVCenter));
-        } else {
-            item->setText(compact ? QString() : fullText);
-            item->setTextAlignment(compact ? Qt::AlignCenter : (Qt::AlignLeft | Qt::AlignVCenter));
-        }
+        item->setText(compact ? QString() : fullText);
+        item->setTextAlignment(compact ? Qt::AlignCenter : (Qt::AlignLeft | Qt::AlignVCenter));
     }
+    sidebarList_->doItemsLayout();
+    if (sidebarList_->viewport()) sidebarList_->viewport()->update();
 }
 
 void MainWindow::updateSidebarThumbnailsForPath(const QString& filePath) {
-    const QImage img = thumbImageCache_.value(filePath);
-    if (img.isNull()) return;
+    QPixmap pm = sidebarCoverCache_.value(filePath);
+    if (pm.isNull()) pm = thumbPixmapCache_.value(filePath);
+    if (pm.isNull()) return;
     for (int i = 0; i < sidebarList_->count(); ++i) {
         QListWidgetItem* item = sidebarList_->item(i);
         if (!item) continue;
         if (item->data(Qt::UserRole + 2).toString() == filePath) {
+            updateSidebarCoverCache(filePath, pm);
             const QString kind = item->data(Qt::UserRole).toString();
             const bool isAlb = (kind == QStringLiteral("album"));
             const QString albIconKey = isAlb ? item->data(Qt::UserRole + 4).toString() : QString();
-            item->setIcon(makeSidebarThumbIcon(img, isAlb ? QColor(0x7C, 0x3A, 0xED) : QColor(0x02, 0x84, 0xC7),
+            const QString albIconColor = isAlb ? item->data(Qt::UserRole + 5).toString() : QString();
+            item->setIcon(makeSidebarThumbIcon(pm, isAlb ? QColor(0x7C, 0x3A, 0xED) : QColor(0x02, 0x84, 0xC7),
                                                isAlb ? UiIconKind::Album : UiIconKind::Folder,
-                                               albIconKey));
+                                               albIconKey, albIconColor));
+        }
+    }
+}
+
+int MainWindow::targetThumbDecodeDim() const {
+    const double dpr = std::max(1.0, devicePixelRatioF());
+    return std::clamp(qRound(thumbSize_ * dpr), 180, 288);
+}
+
+void MainWindow::updateSidebarCoverCache(const QString& filePath, const QPixmap& pm) {
+    if (filePath.isEmpty() || pm.isNull()) return;
+    if (sidebarCoverCache_.size() > 96 && !sidebarCoverCache_.contains(filePath)) {
+        sidebarCoverCache_.clear();
+    }
+    sidebarCoverCache_.insert(filePath, pm.scaled(52, 40, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation));
+}
+
+void MainWindow::removeThumbFromCache(const QString& filePath) {
+    if (!thumbPixmapCache_.contains(filePath)) return;
+    const QPixmap old = thumbPixmapCache_.take(filePath);
+    const size_t bytes = static_cast<size_t>(std::max(0, old.width())) *
+                         static_cast<size_t>(std::max(0, old.height())) *
+                         static_cast<size_t>(std::max(1, old.depth() / 8));
+    thumbCacheBytes_ = (thumbCacheBytes_ > bytes) ? (thumbCacheBytes_ - bytes) : 0;
+    thumbCacheOrder_.removeAll(filePath);
+}
+
+void MainWindow::insertThumbCache(const QString& filePath, const QPixmap& pm, const QSet<QString>& pinnedPaths) {
+    if (filePath.isEmpty() || pm.isNull()) return;
+    removeThumbFromCache(filePath);
+
+    const size_t bytes = static_cast<size_t>(std::max(1, pm.width())) *
+                         static_cast<size_t>(std::max(1, pm.height())) *
+                         static_cast<size_t>(std::max(1, pm.depth() / 8));
+    thumbPixmapCache_.insert(filePath, pm);
+    thumbCacheOrder_.append(filePath);
+    thumbCacheBytes_ += bytes;
+
+    constexpr int kMaxThumbEntries = 220;
+    constexpr size_t kMaxThumbBytes = 40ULL * 1024ULL * 1024ULL;
+
+    int pass = 0;
+    while ((thumbCacheOrder_.size() > kMaxThumbEntries || thumbCacheBytes_ > kMaxThumbBytes) &&
+           thumbCacheOrder_.size() > 1) {
+        bool evicted = false;
+        for (int i = 0; i < thumbCacheOrder_.size() - 1; ++i) {
+            const QString cand = thumbCacheOrder_[i];
+            if (pass == 0 && pinnedPaths.contains(cand)) {
+                continue;
+            }
+            removeThumbFromCache(cand);
+            evicted = true;
+            break;
+        }
+        if (!evicted) {
+            if (pass == 0) {
+                ++pass;
+            } else {
+                break;
+            }
         }
     }
 }
 
 void MainWindow::reloadPhotoGrid() {
     photoGrid_->setUpdatesEnabled(false);
+    photoGrid_->resetSmoothScroll();
     photoGrid_->clear();
     thumbQueue_.clear();
     pendingThumbs_.clear();
+    failedThumbs_.clear();
 
-    QList<PhotoRecord> rawList = db_->queryPhotos(currentFolderFilter_, currentAlbumFilter_, onlyStarredFilter_, searchQuery_);
+    QList<PhotoRecord> rawList = db_->queryPhotos(currentFolderFilter_, currentAlbumFilter_, onlyStarredFilter_, searchQuery_, currentPersonFilter_);
     if (rawList.size() <= 500) {
         QList<qint64> missingIds;
         QList<PhotoRecord> existing;
@@ -3398,15 +4731,8 @@ void MainWindow::reloadPhotoGrid() {
     currentPhotos_ = std::move(rawList);
     statusCountLabel_->setText(trUi(QString("%1 фото").arg(currentPhotos_.size()),
                                     QString("%1 photos").arg(currentPhotos_.size())));
+    updatePersonBanner();
     gridContentStack_->setCurrentIndex(currentPhotos_.isEmpty() ? 0 : 1);
-
-    const int cardW = thumbSize_;
-    const int cardH = thumbSize_ * 3 / 4;
-    QPixmap placeholderPix(cardW, cardH);
-    placeholderPix.fill(AppSettings::instance().effectiveDarkTheme()
-                            ? QColor(0x23, 0x26, 0x34)
-                            : QColor(0xE2, 0xE8, 0xF0));
-    const QIcon placeholderIcon(placeholderPix);
 
     for (int i = 0; i < currentPhotos_.size(); ++i) {
         const PhotoRecord& rec = currentPhotos_[i];
@@ -3415,20 +4741,19 @@ void MainWindow::reloadPhotoGrid() {
         item->setData(Qt::UserRole, rec.filePath);
         item->setData(PhotoCardDelegate::StarredRole, rec.starred);
         item->setData(PhotoCardDelegate::IsPsdRole, rec.filePath.endsWith(QStringLiteral(".psd"), Qt::CaseInsensitive));
-
-        if (thumbImageCache_.contains(rec.filePath)) {
-            const QPixmap pm = QPixmap::fromImage(thumbImageCache_.value(rec.filePath));
-            item->setData(PhotoCardDelegate::ThumbPixmapRole, pm);
-            item->setIcon(QIcon(pm));
-        } else {
-            item->setData(PhotoCardDelegate::ThumbPixmapRole, placeholderPix);
-            item->setIcon(placeholderIcon);
-        }
         photoGrid_->addItem(item);
     }
 
+    photoGrid_->syncGridGeometry(thumbSize_);
     photoGrid_->setUpdatesEnabled(true);
     prioritizeVisibleThumbnails();
+    QTimer::singleShot(0, this, &MainWindow::prioritizeVisibleThumbnails);
+
+    for (const QString& coverFp : sidebarWantedCovers_) {
+        if (!sidebarCoverCache_.contains(coverFp) && !thumbPixmapCache_.contains(coverFp)) {
+            enqueueThumbnail(coverFp, false);
+        }
+    }
 
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     if (!pruneInFlight_ && (nowMs - lastPruneMs_ > 2500)) {
@@ -3442,17 +4767,18 @@ void MainWindow::refreshGridItemIcon(int row) {
     QListWidgetItem* item = photoGrid_->item(row);
     item->setData(PhotoCardDelegate::StarredRole, rec.starred);
     item->setData(PhotoCardDelegate::IsPsdRole, rec.filePath.endsWith(QStringLiteral(".psd"), Qt::CaseInsensitive));
-    if (thumbImageCache_.contains(rec.filePath)) {
-        const QPixmap pm = QPixmap::fromImage(thumbImageCache_.value(rec.filePath));
-        item->setData(PhotoCardDelegate::ThumbPixmapRole, pm);
-        item->setIcon(QIcon(pm));
-    }
     const QString title = rec.caption.isEmpty() ? rec.fileName : rec.caption;
     item->setText(title);
+    if (photoGrid_->viewport()) {
+        photoGrid_->viewport()->update(photoGrid_->visualItemRect(item));
+    }
 }
 
 void MainWindow::enqueueThumbnail(const QString& filePath, bool highPriority) {
-    if (filePath.isEmpty() || thumbImageCache_.contains(filePath) || inFlightThumbs_.contains(filePath)) return;
+    if (filePath.isEmpty() || thumbPixmapCache_.contains(filePath) ||
+        inFlightThumbs_.contains(filePath) || failedThumbs_.contains(filePath)) {
+        return;
+    }
     if (pendingThumbs_.contains(filePath)) {
         if (highPriority) {
             thumbQueue_.removeOne(filePath);
@@ -3469,40 +4795,118 @@ void MainWindow::enqueueThumbnail(const QString& filePath, bool highPriority) {
     pumpThumbnailQueue();
 }
 
+QPair<int, int> MainWindow::visibleGridIndexRange(const QRect& area) const {
+    if (!photoGrid_ || !photoGrid_->viewport()) return {0, 0};
+    const int total = std::min<int>(photoGrid_->count(), currentPhotos_.size());
+    if (total <= 0) return {0, 0};
+
+    const QSize gs = photoGrid_->gridSize();
+    const int cellW = std::max(1, gs.width());
+    const int cellH = std::max(1, gs.height());
+    const int vpW = std::max(1, photoGrid_->viewport()->width());
+    const int colsEst = std::max(1, vpW / cellW);
+    const int scrollY = photoGrid_->verticalScrollBar() ? photoGrid_->verticalScrollBar()->value() : 0;
+
+    const int docTop = scrollY + area.top();
+    const int docBottom = scrollY + area.bottom();
+    const int firstRow = std::max(0, (docTop / cellH) - 1);
+    const int lastRow = std::max(0, (docBottom / cellH) + 1);
+
+    const int minCols = std::max(1, colsEst - 1);
+    const int maxCols = colsEst + 1;
+    const int startIdx = std::clamp(firstRow * minCols, 0, total);
+    const int endIdx = std::clamp((lastRow + 1) * maxCols, 0, total);
+    return {startIdx, endIdx};
+}
+
 void MainWindow::prioritizeVisibleThumbnails() {
-    if (currentPhotos_.isEmpty()) return;
+    if (currentPhotos_.isEmpty() || !photoGrid_ || !photoGrid_->viewport()) return;
+    if (mainStack_ && mainStack_->currentIndex() != 0) return;
+    if (!photoGrid_->isVisible()) return;
+
     const QRect vp = photoGrid_->viewport()->rect();
-    const int total = photoGrid_->count();
-    QList<QString> visiblePaths;
-    for (int i = 0; i < total; ++i) {
+    if (vp.width() < 40 || vp.height() < 40) return;
+    const QRect bufferVp = vp.adjusted(0, -vp.height(), 0, vp.height());
+
+    const auto range = visibleGridIndexRange(bufferVp);
+    QList<QString> visibleMissing;
+    QList<QString> bufferMissing;
+    QSet<QString> wantedWindow;
+
+    for (int i = range.first; i < range.second; ++i) {
         const QRect r = photoGrid_->visualItemRect(photoGrid_->item(i));
-        if (r.intersects(vp)) {
-            const QString fp = currentPhotos_[i].filePath;
-            if (!thumbImageCache_.contains(fp)) {
-                visiblePaths.append(fp);
+        if (!r.isValid() || !r.intersects(bufferVp)) continue;
+        const QString& fp = currentPhotos_[i].filePath;
+        wantedWindow.insert(fp);
+        if (thumbPixmapCache_.contains(fp)) {
+            if (!thumbCacheOrder_.isEmpty() && thumbCacheOrder_.last() != fp) {
+                thumbCacheOrder_.removeAll(fp);
+                thumbCacheOrder_.append(fp);
             }
+        } else if (failedThumbs_.contains(fp)) {
+            continue;
+        } else if (r.intersects(vp)) {
+            visibleMissing.append(fp);
+        } else if (bufferMissing.size() < 56) {
+            bufferMissing.append(fp);
         }
     }
-    for (int i = visiblePaths.size() - 1; i >= 0; --i) {
-        enqueueThumbnail(visiblePaths[i], true);
-    }
-    // Also queue a small buffer around visible items rather than blocking with 600+ immediately
-    int queued = 0;
-    for (int i = 0; i < total && queued < 60; ++i) {
-        const QString fp = currentPhotos_[i].filePath;
-        if (!thumbImageCache_.contains(fp) && !pendingThumbs_.contains(fp) && !inFlightThumbs_.contains(fp)) {
-            enqueueThumbnail(fp, false);
-            ++queued;
+
+    // Cancel stale queued thumbnails outside the current scroll window (keep sidebar covers)
+    for (int i = thumbQueue_.size() - 1; i >= 0; --i) {
+        const QString& qfp = thumbQueue_[i];
+        if (!wantedWindow.contains(qfp) && !sidebarWantedCovers_.contains(qfp)) {
+            pendingThumbs_.remove(qfp);
+            thumbQueue_.removeAt(i);
         }
+    }
+
+    for (const QString& fp : bufferMissing) {
+        enqueueThumbnail(fp, false);
+    }
+    for (int i = visibleMissing.size() - 1; i >= 0; --i) {
+        enqueueThumbnail(visibleMissing[i], true);
+    }
+}
+
+void MainWindow::prioritizeEditorFilmstripThumbnails() {
+    if (currentPhotos_.isEmpty() || !editorFilmstrip_ || !editorFilmstrip_->viewport()) return;
+    const QRect vp = editorFilmstrip_->viewport()->rect();
+    const QRect bufferVp = vp.adjusted(-vp.width() / 2, 0, vp.width() / 2, 0);
+    const int total = editorFilmstrip_->count();
+
+    QList<QString> visibleMissing;
+    QList<QString> bufferMissing;
+    for (int i = 0; i < total; ++i) {
+        const QRect r = editorFilmstrip_->visualItemRect(editorFilmstrip_->item(i));
+        if (!r.intersects(bufferVp)) continue;
+        const QString fp = editorFilmstrip_->item(i)->data(Qt::UserRole).toString();
+        if (fp.isEmpty()) continue;
+        if (thumbPixmapCache_.contains(fp)) {
+            thumbCacheOrder_.removeAll(fp);
+            thumbCacheOrder_.append(fp);
+        } else if (r.intersects(vp)) {
+            visibleMissing.append(fp);
+        } else if (bufferMissing.size() < 12) {
+            bufferMissing.append(fp);
+        }
+    }
+    for (const QString& fp : bufferMissing) {
+        enqueueThumbnail(fp, false);
+    }
+    for (int i = visibleMissing.size() - 1; i >= 0; --i) {
+        enqueueThumbnail(visibleMissing[i], true);
     }
 }
 
 void MainWindow::pumpThumbnailQueue() {
-    constexpr int kMaxWorkers = 4;
-    while (inFlightThumbs_.size() < kMaxWorkers && !thumbQueue_.isEmpty()) {
+    const int maxWorkers = std::clamp(QThread::idealThreadCount() / 2, 2, 3);
+    const int decodeDim = targetThumbDecodeDim();
+
+    while (inFlightThumbs_.size() < maxWorkers && !thumbQueue_.isEmpty()) {
         const QString filePath = thumbQueue_.takeFirst();
         pendingThumbs_.remove(filePath);
-        if (thumbImageCache_.contains(filePath) || inFlightThumbs_.contains(filePath)) continue;
+        if (thumbPixmapCache_.contains(filePath) || inFlightThumbs_.contains(filePath)) continue;
         if (!QFileInfo::exists(filePath)) {
             removeMissingPhotoFromView(filePath);
             continue;
@@ -3516,37 +4920,65 @@ void MainWindow::pumpThumbnailQueue() {
             watcher->deleteLater();
 
             if (res.success && !res.image.isNull()) {
-                thumbImageCache_.insert(filePath, res.image);
-                updateSidebarThumbnailsForPath(filePath);
-
-                for (int i = 0; i < currentPhotos_.size(); ++i) {
-                    if (currentPhotos_[i].filePath == filePath) {
-                        refreshGridItemIcon(i);
+                QSet<QString> pinned;
+                if (mainStack_ && mainStack_->currentIndex() == 0 && photoGrid_ && photoGrid_->viewport()) {
+                    const QRect vp = photoGrid_->viewport()->rect();
+                    const auto vpRange = visibleGridIndexRange(vp);
+                    for (int i = vpRange.first; i < vpRange.second; ++i) {
+                        if (photoGrid_->visualItemRect(photoGrid_->item(i)).intersects(vp)) {
+                            pinned.insert(currentPhotos_[i].filePath);
+                        }
                     }
                 }
-                const QPixmap filmPm = QPixmap::fromImage(res.image.scaled(44, 32, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-                const QIcon filmIcon(filmPm);
-                for (int i = 0; i < editorFilmstrip_->count(); ++i) {
-                    QListWidgetItem* item = editorFilmstrip_->item(i);
-                    if (item && item->data(Qt::UserRole).toString() == filePath) {
-                        item->setData(Qt::UserRole + 5, filmPm);
-                        item->setIcon(filmIcon);
+                const QPixmap pm = QPixmap::fromImage(res.image);
+                insertThumbCache(filePath, pm, pinned);
+                updateSidebarThumbnailsForPath(filePath);
+
+                if (photoGrid_ && photoGrid_->viewport() && mainStack_ && mainStack_->currentIndex() == 0) {
+                    const QRect vp = photoGrid_->viewport()->rect();
+                    const auto vpRange = visibleGridIndexRange(vp);
+                    for (int i = vpRange.first; i < vpRange.second; ++i) {
+                        if (currentPhotos_[i].filePath == filePath) {
+                            const QRect ir = photoGrid_->visualItemRect(photoGrid_->item(i));
+                            if (ir.intersects(vp)) {
+                                photoGrid_->viewport()->update(ir);
+                            }
+                        }
+                    }
+                }
+                if (editorFilmstrip_ && editorFilmstrip_->viewport() && mainStack_ && mainStack_->currentIndex() == 1) {
+                    for (int i = 0; i < editorFilmstrip_->count(); ++i) {
+                        QListWidgetItem* item = editorFilmstrip_->item(i);
+                        if (item && item->data(Qt::UserRole).toString() == filePath) {
+                            editorFilmstrip_->viewport()->update(editorFilmstrip_->visualItemRect(item));
+                        }
                     }
                 }
             } else if (!QFileInfo::exists(filePath)) {
                 removeMissingPhotoFromView(filePath);
+            } else {
+                failedThumbs_.insert(filePath);
             }
 
             if (!thumbQueue_.isEmpty()) {
                 pumpThumbnailQueue();
-            } else if (inFlightThumbs_.isEmpty()) {
-                // Continue loading remaining unseen items lazily in small batches
-                prioritizeVisibleThumbnails();
+            } else if (inFlightThumbs_.isEmpty() && mainStack_ && mainStack_->currentIndex() == 0 &&
+                       photoGrid_ && photoGrid_->isVisible() && photoGrid_->viewport()) {
+                const QRect vp = photoGrid_->viewport()->rect();
+                const auto vpRange = visibleGridIndexRange(vp);
+                for (int i = vpRange.first; i < vpRange.second; ++i) {
+                    if (!photoGrid_->visualItemRect(photoGrid_->item(i)).intersects(vp)) continue;
+                    const QString& fp = currentPhotos_[i].filePath;
+                    if (!thumbPixmapCache_.contains(fp) && !failedThumbs_.contains(fp)) {
+                        prioritizeVisibleThumbnails();
+                        break;
+                    }
+                }
             }
         });
 
-        watcher->setFuture(QtConcurrent::run([filePath]() {
-            return ImageLoader::loadImage(filePath, 320);
+        watcher->setFuture(QtConcurrent::run([filePath, decodeDim]() {
+            return ImageLoader::loadImage(filePath, decodeDim);
         }));
     }
 }
@@ -3583,6 +5015,7 @@ void MainWindow::startFolderImport(const QString& dirPath, const QString& progre
 
         currentFolderFilter_ = QDir::toNativeSeparators(QFileInfo(dirPath).absoluteFilePath());
         currentAlbumFilter_ = 0;
+        currentPersonFilter_ = 0;
         onlyStarredFilter_ = false;
         {
             const QSignalBlocker b(starredFilterBtn_);
@@ -3591,6 +5024,7 @@ void MainWindow::startFolderImport(const QString& dirPath, const QString& progre
         }
         reloadSidebar();
         reloadPhotoGrid();
+        scheduleFaceScanAsync(400);
 
         if (!cancelled->load()) {
             QMessageBox::information(this, progressTitle,
@@ -3634,9 +5068,9 @@ void MainWindow::onScanPicturesClicked() {
 }
 
 void MainWindow::onCreateAlbumClicked() {
-    AlbumPropertiesDialog dlg(true, QString(), QString(), this);
+    AlbumPropertiesDialog dlg(true, QString(), QString(), QString(), this);
     if (dlg.exec() == QDialog::Accepted && !dlg.albumName().isEmpty()) {
-        db_->createAlbum(dlg.albumName(), dlg.selectedIconKey());
+        db_->createAlbum(dlg.albumName(), dlg.selectedIconKey(), dlg.selectedIconColor());
         reloadSidebar();
     }
 }
@@ -3661,25 +5095,42 @@ void MainWindow::onSidebarItemActivated(QListWidgetItem* current) {
         } else if (sec == QStringLiteral("folders")) {
             foldersCollapsed_ = !foldersCollapsed_;
             st.setValue(QStringLiteral("sidebar/foldersCollapsed"), foldersCollapsed_);
+        } else if (sec == QStringLiteral("people")) {
+            peopleCollapsed_ = !peopleCollapsed_;
+            st.setValue(QStringLiteral("sidebar/peopleCollapsed"), peopleCollapsed_);
         }
+        reloadSidebar();
+        return;
+    }
+    if (kind == QStringLiteral("people_all")) {
+        openPeopleManagerDialog();
         reloadSidebar();
         return;
     }
     if (kind == QStringLiteral("all")) {
         currentFolderFilter_.clear();
         currentAlbumFilter_ = 0;
+        currentPersonFilter_ = 0;
         onlyStarredFilter_ = false;
     } else if (kind == QStringLiteral("starred")) {
         currentFolderFilter_.clear();
         currentAlbumFilter_ = 0;
+        currentPersonFilter_ = 0;
         onlyStarredFilter_ = true;
     } else if (kind == QStringLiteral("folder")) {
         currentFolderFilter_ = current->data(Qt::UserRole + 1).toString();
         currentAlbumFilter_ = 0;
+        currentPersonFilter_ = 0;
         onlyStarredFilter_ = false;
     } else if (kind == QStringLiteral("album")) {
         currentFolderFilter_.clear();
         currentAlbumFilter_ = current->data(Qt::UserRole + 1).toLongLong();
+        currentPersonFilter_ = 0;
+        onlyStarredFilter_ = false;
+    } else if (kind == QStringLiteral("person")) {
+        currentFolderFilter_.clear();
+        currentAlbumFilter_ = 0;
+        currentPersonFilter_ = current->data(Qt::UserRole + 1).toLongLong();
         onlyStarredFilter_ = false;
     } else {
         return;
@@ -3703,13 +5154,137 @@ void MainWindow::showSidebarContextMenu(const QPoint& pos) {
     if (kind == QStringLiteral("section")) {
         QMenu menu(this);
         const QString sec = item->data(Qt::UserRole + 1).toString();
-        const bool collapsed = (sec == QStringLiteral("collection")) ? collectionCollapsed_
-                               : (sec == QStringLiteral("albums") ? albumsCollapsed_ : foldersCollapsed_);
+        bool collapsed = false;
+        if (sec == QStringLiteral("collection")) collapsed = collectionCollapsed_;
+        else if (sec == QStringLiteral("albums")) collapsed = albumsCollapsed_;
+        else if (sec == QStringLiteral("folders")) collapsed = foldersCollapsed_;
+        else if (sec == QStringLiteral("people")) collapsed = peopleCollapsed_;
         QAction* toggleAct = menu.addAction(
             collapsed ? trUi(QStringLiteral("Развернуть раздел"), QStringLiteral("Expand Section"))
                       : trUi(QStringLiteral("Свернуть раздел"), QStringLiteral("Collapse Section")));
-        if (menu.exec(sidebarList_->viewport()->mapToGlobal(pos)) == toggleAct) {
+        QAction* peopleMgrAct = nullptr;
+        if (sec == QStringLiteral("people")) {
+            menu.addSeparator();
+            peopleMgrAct = menu.addAction(
+                makeSidebarPeopleAllIcon(),
+                trUi(QStringLiteral("Все лица и поиск людей..."), QStringLiteral("All Faces & People...")));
+        }
+        QAction* chosen = menu.exec(sidebarList_->viewport()->mapToGlobal(pos));
+        if (chosen == toggleAct) {
             onSidebarItemActivated(item);
+        } else if (peopleMgrAct && chosen == peopleMgrAct) {
+            openPeopleManagerDialog();
+        }
+        return;
+    }
+
+    if (kind == QStringLiteral("person")) {
+        const qint64 personId = item->data(Qt::UserRole + 1).toLongLong();
+        if (personId <= 0) return;
+        const QString curName = item->data(Qt::UserRole + 4).toString();
+
+        QMenu menu(this);
+        QAction* renameAct = menu.addAction(
+            makeUiIcon(UiIconKind::Edit, QColor(0xA8, 0x55, 0xF7), 15),
+            trUi(QStringLiteral("Назвать / переименовать человека..."), QStringLiteral("Name / Rename Person...")));
+
+        const QList<QPair<PersonRecord, double>> mergeCands = db_->listMergeCandidatesFor(personId);
+        QMenu* mergeSub = nullptr;
+        QAction* mergeDialogAct = nullptr;
+        if (mergeCands.size() > 10) {
+            mergeDialogAct = menu.addAction(
+                makeUiIcon(UiIconKind::Merge, QColor(0xA8, 0x55, 0xF7), 15),
+                trUi(QString("Объединить с человеком... (%1)").arg(mergeCands.size()),
+                     QString("Merge with Person... (%1)").arg(mergeCands.size())));
+        } else if (!mergeCands.isEmpty()) {
+            mergeSub = menu.addMenu(
+                makeUiIcon(UiIconKind::Merge, QColor(0xA8, 0x55, 0xF7), 15),
+                trUi(QStringLiteral("Объединить с..."), QStringLiteral("Merge with...")));
+            for (const QPair<PersonRecord, double>& mc : mergeCands) {
+                const PersonRecord& cand = mc.first;
+                const double sim = mc.second;
+                const QString cname = cand.name.isEmpty()
+                                          ? trUi(QString("Неизвестный #%1").arg(cand.id),
+                                                 QString("Unknown #%1").arg(cand.id))
+                                          : cand.name;
+                const int pct = qRound(std::clamp(sim, 0.0, 1.0) * 100.0);
+                const QString lbl = pct >= 10
+                                        ? trUi(QString("%1 (%2 фото · %3%)").arg(cname).arg(cand.photoCount).arg(pct),
+                                               QString("%1 (%2 photos · %3%)").arg(cname).arg(cand.photoCount).arg(pct))
+                                        : trUi(QString("%1 (%2 фото)").arg(cname).arg(cand.photoCount),
+                                               QString("%1 (%2 photos)").arg(cname).arg(cand.photoCount));
+                QAction* ma = mergeSub->addAction(makeSidebarFaceIcon(cand.coverThumbPng), lbl);
+                ma->setData(cand.id);
+            }
+        }
+
+        QAction* manageAct = menu.addAction(
+            makeSidebarPeopleAllIcon(),
+            trUi(QStringLiteral("Все лица и подписи..."), QStringLiteral("All Faces & Labels...")));
+        menu.addSeparator();
+        QAction* hideAct = menu.addAction(
+            makeUiIcon(UiIconKind::Trash, QColor(0xEF, 0x44, 0x44), 15),
+            trUi(QStringLiteral("Скрыть из списка людей"), QStringLiteral("Hide from People")));
+
+        QAction* chosen = menu.exec(sidebarList_->viewport()->mapToGlobal(pos));
+        if (!chosen) return;
+        if (chosen == renameAct) {
+            bool ok = false;
+            const QString newName = QInputDialog::getText(
+                this,
+                trUi(QStringLiteral("Имя человека"), QStringLiteral("Person Name")),
+                trUi(QStringLiteral("Введите имя (совпадающие имена объединятся автоматически):"),
+                     QStringLiteral("Enter name (matching names merge automatically):")),
+                QLineEdit::Normal, curName, &ok);
+            if (ok) {
+                db_->renamePerson(personId, newName.trimmed());
+                if (!newName.trimmed().isEmpty() && currentPersonFilter_ == personId) {
+                    for (const PersonRecord& pr : db_->listPeople(false)) {
+                        if (pr.name.compare(newName.trimmed(), Qt::CaseInsensitive) == 0) {
+                            currentPersonFilter_ = pr.id;
+                            break;
+                        }
+                    }
+                }
+                reloadSidebar();
+                updatePersonBanner();
+                reloadPhotoGrid();
+            }
+        } else if (mergeDialogAct && chosen == mergeDialogAct) {
+            PersonPickerDialog dlg(
+                trUi(QStringLiteral("Объединить с человеком"), QStringLiteral("Merge with Person")),
+                mergeCands, false, this);
+            if (dlg.exec() == QDialog::Accepted) {
+                const qint64 targetId = dlg.selectedPersonId();
+                if (targetId > 0 && db_->mergePeople(targetId, personId)) {
+                    if (currentPersonFilter_ == personId) {
+                        currentPersonFilter_ = targetId;
+                    }
+                    reloadSidebar();
+                    updatePersonBanner();
+                    reloadPhotoGrid();
+                }
+            }
+        } else if (mergeSub && chosen->parentWidget() == mergeSub && chosen->data().toLongLong() > 0) {
+            const qint64 targetId = chosen->data().toLongLong();
+            if (db_->mergePeople(targetId, personId)) {
+                if (currentPersonFilter_ == personId) {
+                    currentPersonFilter_ = targetId;
+                }
+                reloadSidebar();
+                updatePersonBanner();
+                reloadPhotoGrid();
+            }
+        } else if (chosen == manageAct) {
+            openPeopleManagerDialog();
+        } else if (chosen == hideAct) {
+            db_->setPersonHidden(personId, true);
+            if (currentPersonFilter_ == personId) {
+                currentPersonFilter_ = 0;
+            }
+            reloadSidebar();
+            updatePersonBanner();
+            reloadPhotoGrid();
         }
         return;
     }
@@ -3772,18 +5347,19 @@ void MainWindow::showSidebarContextMenu(const QPoint& pos) {
         const qint64 albId = item->data(Qt::UserRole + 1).toLongLong();
         if (albId <= 0) return;
         const QString curIconKey = item->data(Qt::UserRole + 4).toString();
+        const QString curIconColor = item->data(Qt::UserRole + 5).toString();
 
         QMenu menu(this);
         QAction* pickIconAct = menu.addAction(
             curIconKey.isEmpty()
                 ? makeUiIcon(UiIconKind::Album, QColor(0xA8, 0x55, 0xF7), 16)
-                : makeAlbumPresetIcon(curIconKey, 16),
-            trUi(QStringLiteral("Выбрать иконку..."), QStringLiteral("Choose Icon...")));
+                : makeAlbumPresetIcon(curIconKey, 16, false, curIconColor),
+            trUi(QStringLiteral("Настроить иконку, цвет и эмодзи..."), QStringLiteral("Customize Icon, Color & Emoji...")));
         QAction* clearIconAct = nullptr;
         if (!curIconKey.isEmpty()) {
             clearIconAct = menu.addAction(
                 makeUiIcon(UiIconKind::Undo, QColor(0x94, 0xA3, 0xB8), 15),
-                trUi(QStringLiteral("Убрать иконку"), QStringLiteral("Remove Icon")));
+                trUi(QStringLiteral("Вернуть фото-миниатюру"), QStringLiteral("Use Photo Thumbnail")));
         }
         menu.addSeparator();
         QAction* delAlbAct = menu.addAction(
@@ -3793,13 +5369,13 @@ void MainWindow::showSidebarContextMenu(const QPoint& pos) {
         QAction* chosen = menu.exec(sidebarList_->viewport()->mapToGlobal(pos));
         if (!chosen) return;
         if (chosen == pickIconAct) {
-            AlbumPropertiesDialog dlg(false, QString(), curIconKey, this);
+            AlbumPropertiesDialog dlg(false, QString(), curIconKey, curIconColor, this);
             if (dlg.exec() == QDialog::Accepted) {
-                db_->setAlbumIcon(albId, dlg.selectedIconKey());
+                db_->setAlbumIcon(albId, dlg.selectedIconKey(), dlg.selectedIconColor());
                 reloadSidebar();
             }
         } else if (clearIconAct && chosen == clearIconAct) {
-            db_->setAlbumIcon(albId, QString());
+            db_->setAlbumIcon(albId, QString(), QString());
             reloadSidebar();
         } else if (chosen == delAlbAct) {
             db_->deleteAlbum(albId);
@@ -3814,7 +5390,12 @@ void MainWindow::showSidebarContextMenu(const QPoint& pos) {
 
 void MainWindow::purgePathCaches(const QStringList& paths) {
     for (const QString& p : paths) {
-        thumbImageCache_.remove(p);
+        removeThumbFromCache(p);
+        if (photoGrid_) {
+            photoGrid_->invalidatePreparedThumbnail(p);
+        }
+        sidebarCoverCache_.remove(p);
+        failedThumbs_.remove(p);
         editorCache_.remove(p);
         editorCacheOrder_.removeAll(p);
         pendingThumbs_.remove(p);
@@ -3888,6 +5469,7 @@ void MainWindow::toggleRowStarred(int row) {
     db_->setStarred(rec.filePath, rec.starred);
     refreshGridItemIcon(row);
     reloadSidebar();
+    updateTrayBarState();
     if (onlyStarredFilter_ && !rec.starred) {
         reloadPhotoGrid();
     }
@@ -3898,11 +5480,18 @@ void MainWindow::showRowAlbumMenu(int row, const QPoint& globalPos) {
     const PhotoRecord& rec = currentPhotos_[row];
 
     QMenu menu(this);
+    QAction* removeCurAlbAct = nullptr;
+    if (currentAlbumFilter_ > 0) {
+        removeCurAlbAct = menu.addAction(
+            makeUiIcon(UiIconKind::Trash, QColor(0xEF, 0x44, 0x44), 16),
+            trUi(QStringLiteral("Убрать из этого альбома"), QStringLiteral("Remove from This Album")));
+        menu.addSeparator();
+    }
     const QList<AlbumRecord> albums = db_->listAlbums();
     for (const AlbumRecord& alb : albums) {
         const QIcon albIcon = alb.iconKey.isEmpty()
                                   ? makeUiIcon(UiIconKind::Album, QColor(0x7C, 0x3A, 0xED), 16)
-                                  : makeAlbumPresetIcon(alb.iconKey, 16);
+                                  : makeAlbumPresetIcon(alb.iconKey, 16, false, alb.iconColor);
         QAction* act = menu.addAction(albIcon,
                                       trUi(QString("Добавить в «%1»").arg(alb.name),
                                            QString("Add to \"%1\"").arg(alb.name)));
@@ -3917,10 +5506,18 @@ void MainWindow::showRowAlbumMenu(int row, const QPoint& globalPos) {
     QAction* chosen = menu.exec(globalPos);
     if (!chosen) return;
 
+    if (removeCurAlbAct && chosen == removeCurAlbAct) {
+        if (db_->removePhotosFromAlbum({rec.id}, currentAlbumFilter_)) {
+            reloadSidebar();
+            reloadPhotoGrid();
+        }
+        return;
+    }
+
     if (chosen == createAct) {
-        AlbumPropertiesDialog dlg(true, QString(), QString(), this);
+        AlbumPropertiesDialog dlg(true, QString(), QString(), QString(), this);
         if (dlg.exec() == QDialog::Accepted && !dlg.albumName().isEmpty()) {
-            const qint64 newId = db_->createAlbum(dlg.albumName(), dlg.selectedIconKey());
+            const qint64 newId = db_->createAlbum(dlg.albumName(), dlg.selectedIconKey(), dlg.selectedIconColor());
             if (newId > 0) {
                 db_->addPhotoToAlbum(rec.id, newId);
                 reloadSidebar();
@@ -3946,6 +5543,7 @@ void MainWindow::setSelectedStarred(bool starred) {
         }
     }
     reloadSidebar();
+    updateTrayBarState();
     if (onlyStarredFilter_ && !starred) {
         reloadPhotoGrid();
     }
@@ -3956,8 +5554,8 @@ void MainWindow::onAddSelectedToAlbum() {
     if (albumId <= 0) {
         QMessageBox::information(this,
                                  trUi(QStringLiteral("Нет альбомов"), QStringLiteral("No Albums")),
-                                 trUi(QStringLiteral("Сначала создайте альбом кнопкой «+ Альбом»."),
-                                      QStringLiteral("Create an album first using \"+ Album\".")));
+                                 trUi(QStringLiteral("Сначала создайте альбом кнопкой «+ Новый альбом»."),
+                                      QStringLiteral("Create an album first using \"+ New Album\".")));
         return;
     }
     for (QListWidgetItem* item : photoGrid_->selectedItems()) {
@@ -3969,6 +5567,23 @@ void MainWindow::onAddSelectedToAlbum() {
     reloadSidebar();
 }
 
+void MainWindow::removeSelectedFromCurrentAlbum() {
+    if (!db_ || currentAlbumFilter_ <= 0 || !photoGrid_) return;
+    QList<qint64> ids;
+    for (QListWidgetItem* item : photoGrid_->selectedItems()) {
+        const int row = photoGrid_->row(item);
+        if (row >= 0 && row < currentPhotos_.size()) {
+            ids.append(currentPhotos_[row].id);
+        }
+    }
+    if (ids.isEmpty()) return;
+    if (db_->removePhotosFromAlbum(ids, currentAlbumFilter_)) {
+        photoGrid_->clearSelection();
+        reloadSidebar();
+        reloadPhotoGrid();
+    }
+}
+
 void MainWindow::showPhotoGridContextMenu(const QPoint& pos) {
     QListWidgetItem* item = photoGrid_->itemAt(pos);
     if (!item) return;
@@ -3976,50 +5591,168 @@ void MainWindow::showPhotoGridContextMenu(const QPoint& pos) {
     if (row < 0 || row >= currentPhotos_.size()) return;
     PhotoRecord& rec = currentPhotos_[row];
 
+    const auto selItems = photoGrid_->selectedItems();
+    const bool multiSel = (selItems.size() > 1 && item->isSelected());
+    const int selCount = multiSel ? selItems.size() : 1;
+
     QMenu menu(this);
-    QAction* openAct = menu.addAction(trUi(QStringLiteral("Открыть в редакторе"), QStringLiteral("Open in Editor")));
+    QAction* openAct = menu.addAction(
+        makeUiIcon(UiIconKind::Edit, QColor(0xA8, 0x55, 0xF7), 15),
+        trUi(QStringLiteral("Открыть в редакторе"), QStringLiteral("Open in Editor")));
+    QAction* explorerAct = menu.addAction(
+        makeUiIcon(UiIconKind::Folder, QColor(0x02, 0x84, 0xC7), 15),
+        trUi(QStringLiteral("Открыть папку с файлом"), QStringLiteral("Open Containing Folder")));
+    QAction* copyPhotoAct = menu.addAction(
+        makeUiIcon(UiIconKind::Copy, QColor(0xA8, 0x55, 0xF7), 15),
+        multiSel
+            ? trUi(QString("Копировать (%1 фото) (Ctrl+C)").arg(selCount),
+                   QString("Copy (%1 photos) (Ctrl+C)").arg(selCount))
+            : trUi(QStringLiteral("Копировать (Ctrl+C)"), QStringLiteral("Copy (Ctrl+C)")));
+    menu.addSeparator();
     QAction* starAct = menu.addAction(makeUnifiedStarIcon(!rec.starred, 16),
                                       rec.starred
                                           ? trUi(QStringLiteral("Убрать из избранного"), QStringLiteral("Remove from Favorites"))
                                           : trUi(QStringLiteral("Добавить в избранное"), QStringLiteral("Add to Favorites")));
-    QMenu* albumSub = menu.addMenu(trUi(QStringLiteral("Добавить в альбом"), QStringLiteral("Add to Album")));
+    QMenu* albumSub = menu.addMenu(
+        makeUiIcon(UiIconKind::Album, QColor(0x7C, 0x3A, 0xED), 15),
+        trUi(QStringLiteral("Добавить в альбом"), QStringLiteral("Add to Album")));
     const QList<AlbumRecord> albums = db_->listAlbums();
     for (const AlbumRecord& alb : albums) {
-        QAction* aa = albumSub->addAction(alb.name);
+        const QIcon albIcon = alb.iconKey.isEmpty()
+                                  ? makeUiIcon(UiIconKind::Album, QColor(0x7C, 0x3A, 0xED), 16)
+                                  : makeAlbumPresetIcon(alb.iconKey, 16, false, alb.iconColor);
+        QAction* aa = albumSub->addAction(albIcon, alb.name);
         aa->setData(alb.id);
     }
-    QAction* createAlbAct = albumSub->addAction(trUi(QStringLiteral("+ Новый альбом..."), QStringLiteral("+ New Album...")));
+    QAction* createAlbAct = albumSub->addAction(
+        makeUiIcon(UiIconKind::Plus, QColor(0xA8, 0x55, 0xF7), 15),
+        trUi(QStringLiteral("+ Новый альбом..."), QStringLiteral("+ New Album...")));
+    QAction* removeFromAlbumAct = nullptr;
+    if (currentAlbumFilter_ > 0) {
+        removeFromAlbumAct = menu.addAction(
+            makeUiIcon(UiIconKind::Trash, QColor(0xEF, 0x44, 0x44), 15),
+            multiSel
+                ? trUi(QString("Убрать из альбома (%1 шт.)").arg(selCount),
+                       QString("Remove from Album (%1)").arg(selCount))
+                : trUi(QStringLiteral("Убрать из альбома"), QStringLiteral("Remove from Album")));
+    }
+
+    QAction* removeFromPersonAct = nullptr;
+    QAction* moveToPersonAct = nullptr;
+    QAction* splitPersonAct = nullptr;
+    menu.addSeparator();
+    if (currentPersonFilter_ > 0) {
+        removeFromPersonAct = menu.addAction(
+            makeUiIcon(UiIconKind::Trash, QColor(0xEF, 0x44, 0x44), 15),
+            trUi(QStringLiteral("Убрать из пака"), QStringLiteral("Remove from Pack")));
+        moveToPersonAct = menu.addAction(
+            makeUiIcon(UiIconKind::Merge, QColor(0xA8, 0x55, 0xF7), 15),
+            trUi(QStringLiteral("Переместить к человеку..."), QStringLiteral("Move to Person...")));
+        splitPersonAct = menu.addAction(
+            makeUiIcon(UiIconKind::Plus, QColor(0xA8, 0x55, 0xF7), 15),
+            trUi(QStringLiteral("Выделить отдельно..."), QStringLiteral("Split Person...")));
+    } else {
+        moveToPersonAct = menu.addAction(
+            makeUiIcon(UiIconKind::Merge, QColor(0xA8, 0x55, 0xF7), 15),
+            trUi(QStringLiteral("Добавить в пак человека..."), QStringLiteral("Add to Person Pack...")));
+    }
 
     menu.addSeparator();
-    QAction* removeAct = menu.addAction(trUi(QStringLiteral("Убрать из библиотеки"), QStringLiteral("Remove from Library")));
+    QAction* removeAct = menu.addAction(
+        makeUiIcon(UiIconKind::Trash, QColor(0x94, 0xA3, 0xB8), 15),
+        multiSel
+            ? trUi(QString("Убрать из библиотеки (%1 шт.)").arg(selCount),
+                   QString("Remove from Library (%1)").arg(selCount))
+            : trUi(QStringLiteral("Убрать из библиотеки"), QStringLiteral("Remove from Library")));
+    QAction* deleteDiskAct = menu.addAction(
+        makeUiIcon(UiIconKind::Trash, QColor(0xEF, 0x44, 0x44), 15),
+        multiSel
+            ? trUi(QString("Удалить с диска (%1 шт.)...").arg(selCount),
+                   QString("Delete from Disk (%1)...").arg(selCount))
+            : trUi(QStringLiteral("Удалить с диска..."), QStringLiteral("Delete from Disk...")));
 
     QAction* chosen = menu.exec(photoGrid_->viewport()->mapToGlobal(pos));
     if (!chosen) return;
 
+    auto collectTargetIds = [&]() {
+        QList<qint64> ids;
+        if (multiSel) {
+            for (QListWidgetItem* si : selItems) {
+                const int sr = photoGrid_->row(si);
+                if (sr >= 0 && sr < currentPhotos_.size()) ids.append(currentPhotos_[sr].id);
+            }
+        } else {
+            ids.append(rec.id);
+        }
+        return ids;
+    };
+    auto collectTargetRecords = [&]() {
+        QList<PhotoRecord> recs;
+        if (multiSel) {
+            for (QListWidgetItem* si : selItems) {
+                const int sr = photoGrid_->row(si);
+                if (sr >= 0 && sr < currentPhotos_.size()) recs.append(currentPhotos_[sr]);
+            }
+        } else {
+            recs.append(rec);
+        }
+        return recs;
+    };
+
     if (chosen == openAct) {
         onOpenEditorForRecord(rec);
+    } else if (chosen == explorerAct) {
+        revealFileInExplorer(rec.filePath);
+    } else if (chosen == copyPhotoAct) {
+        if (multiSel) {
+            copySelectedPhotoToClipboard();
+        } else {
+            const QImage loaded = ImageLoader::loadImage(rec.filePath, 0).image;
+            copyPhotoToClipboard(rec.filePath, loaded);
+        }
     } else if (chosen == starAct) {
-        toggleRowStarred(row);
+        if (multiSel) {
+            setSelectedStarred(!rec.starred);
+        } else {
+            toggleRowStarred(row);
+        }
+    } else if (removeFromAlbumAct && chosen == removeFromAlbumAct) {
+        if (db_->removePhotosFromAlbum(collectTargetIds(), currentAlbumFilter_)) {
+            photoGrid_->clearSelection();
+            reloadSidebar();
+            reloadPhotoGrid();
+        }
+    } else if (chosen == removeFromPersonAct) {
+        removePhotosFromCurrentPerson(collectTargetIds());
+    } else if (chosen == moveToPersonAct) {
+        showMovePhotosToPersonMenu(collectTargetIds(), photoGrid_->viewport()->mapToGlobal(pos));
+    } else if (splitPersonAct && chosen == splitPersonAct) {
+        movePhotosToNewPerson(collectTargetIds());
     } else if (chosen == createAlbAct) {
-        bool ok = false;
-        const QString name = QInputDialog::getText(
-            this,
-            trUi(QStringLiteral("Новый альбом"), QStringLiteral("New Album")),
-            trUi(QStringLiteral("Название альбома:"), QStringLiteral("Album name:")),
-            QLineEdit::Normal, QString(), &ok);
-        if (ok && !name.trimmed().isEmpty()) {
-            const qint64 newId = db_->createAlbum(name.trimmed());
+        AlbumPropertiesDialog dlg(true, QString(), QString(), QString(), this);
+        if (dlg.exec() == QDialog::Accepted && !dlg.albumName().isEmpty()) {
+            const qint64 newId = db_->createAlbum(dlg.albumName(), dlg.selectedIconKey(), dlg.selectedIconColor());
             if (newId > 0) {
-                db_->addPhotoToAlbum(rec.id, newId);
+                for (qint64 pid : collectTargetIds()) {
+                    db_->addPhotoToAlbum(pid, newId);
+                }
                 reloadSidebar();
             }
         }
     } else if (chosen == removeAct) {
-        db_->removePhotoFromLibrary(rec.filePath);
+        const QStringList removedPaths = db_->removePhotosByIds(collectTargetIds());
+        purgePathCaches(removedPaths);
+        photoGrid_->clearSelection();
         reloadSidebar();
+        updatePersonBanner();
         reloadPhotoGrid();
+    } else if (chosen == deleteDiskAct) {
+        deletePhotosFromDisk(collectTargetRecords());
     } else if (chosen->parentWidget() == albumSub && chosen->data().toLongLong() > 0) {
-        db_->addPhotoToAlbum(rec.id, chosen->data().toLongLong());
+        const qint64 albId = chosen->data().toLongLong();
+        for (qint64 pid : collectTargetIds()) {
+            db_->addPhotoToAlbum(pid, albId);
+        }
         reloadSidebar();
     }
 }
@@ -4038,6 +5771,7 @@ void MainWindow::openPhotoInEditor(const QString& filePath) {
     if (rec.filePath.isEmpty()) return;
     currentFolderFilter_ = rec.folderPath;
     currentAlbumFilter_ = 0;
+    currentPersonFilter_ = 0;
     onlyStarredFilter_ = false;
     {
         const QSignalBlocker b(starredFilterBtn_);
@@ -4136,12 +5870,57 @@ void MainWindow::startEditorMovieIfAnimated(const QString& filePath, bool isAnim
     editorMovie_->start();
 }
 
+size_t MainWindow::totalEditorCacheBytes() const {
+    size_t total = 0;
+    for (const QString& key : editorCacheOrder_) {
+        const auto it = editorCache_.constFind(key);
+        if (it == editorCache_.constEnd()) continue;
+        const CachedEditorAsset& a = it.value();
+        total += static_cast<size_t>(std::max<qsizetype>(0, a.raw.sizeInBytes()));
+        if (a.screen.cacheKey() != a.raw.cacheKey()) {
+            total += static_cast<size_t>(std::max<qsizetype>(0, a.screen.sizeInBytes()));
+        }
+        if (a.drag.cacheKey() != a.raw.cacheKey() && a.drag.cacheKey() != a.screen.cacheKey()) {
+            total += static_cast<size_t>(std::max<qsizetype>(0, a.drag.sizeInBytes()));
+        }
+        for (const PsdLayerInfo& layer : a.psdLayers) {
+            total += static_cast<size_t>(std::max<qsizetype>(0, layer.image.sizeInBytes()));
+        }
+    }
+    return total;
+}
+
+void MainWindow::releaseEditorResourcesOnExit() {
+    editingRawImage_ = QImage();
+    editingScreenImage_ = QImage();
+    editingDragImage_ = QImage();
+    editingPreviewLayerImage_ = QImage();
+    editingPsdLayers_.clear();
+    editingLoadedMeta_ = ExifMetadata{};
+    undoStack_.clear();
+    redoStack_.clear();
+    if (editorCanvas_) editorCanvas_->setDisplayImage(QImage(), true);
+    if (editorFilmstrip_) editorFilmstrip_->clear();
+    if (basicTilesList_) basicTilesList_->clear();
+    if (processEffectsList_) processEffectsList_->clear();
+    if (artEffectsList_) artEffectsList_->clear();
+    if (frameEffectsList_) frameEffectsList_->clear();
+    if (editorPsdLayers_) editorPsdLayers_->clear();
+    editorCache_.clear();
+    editorCacheOrder_.clear();
+    preloadingEditorPaths_.clear();
+    QPixmapCache::clear();
+}
+
 void MainWindow::insertEditorCache(const QString& filePath, const CachedEditorAsset& asset) {
     if (filePath.isEmpty() || asset.raw.isNull()) return;
     editorCacheOrder_.removeAll(filePath);
     editorCacheOrder_.append(filePath);
     editorCache_.insert(filePath, asset);
-    while (editorCacheOrder_.size() > 5) {
+
+    constexpr size_t kMaxEditorCacheBytes = 128ULL * 1024ULL * 1024ULL;
+    while (editorCacheOrder_.size() > 3 ||
+           (editorCacheOrder_.size() > 1 && totalEditorCacheBytes() > kMaxEditorCacheBytes)) {
         const QString oldest = editorCacheOrder_.takeFirst();
         editorCache_.remove(oldest);
     }
@@ -4149,6 +5928,9 @@ void MainWindow::insertEditorCache(const QString& filePath, const CachedEditorAs
 
 void MainWindow::preloadNeighborInEditor(int delta) {
     if (currentPhotos_.size() <= 1) return;
+    constexpr size_t kPreloadSkipThreshold = 90ULL * 1024ULL * 1024ULL;
+    if (delta < 0 && totalEditorCacheBytes() > kPreloadSkipThreshold) return;
+
     int idx = -1;
     for (int i = 0; i < currentPhotos_.size(); ++i) {
         if (currentPhotos_[i].filePath == editingRecord_.filePath) {
@@ -4167,7 +5949,9 @@ void MainWindow::preloadNeighborInEditor(int delta) {
         preloadingEditorPaths_.remove(fp);
         const CachedEditorAsset asset = watcher->result();
         watcher->deleteLater();
-        insertEditorCache(fp, asset);
+        if (mainStack_ && mainStack_->currentIndex() == 1) {
+            insertEditorCache(fp, asset);
+        }
     });
     watcher->setFuture(QtConcurrent::run([fp]() {
         CachedEditorAsset asset;
@@ -4197,12 +5981,14 @@ void MainWindow::applyLoadedEditorAsset(const PhotoRecord& rec, const CachedEdit
     editingPsdLayers_ = asset.psdLayers;
     editingIsAnimated_ = asset.isAnimated;
 
-    editorMetaStatus_->setText(
-        QString("%1  ·  %2 × %3 px")
-            .arg(rec.fileName)
-            .arg(asset.raw.width())
-            .arg(asset.raw.height())
-    );
+    const QString metaLine = QString("%1  ·  %2 × %3 px")
+                                 .arg(rec.fileName)
+                                 .arg(asset.raw.width())
+                                 .arg(asset.raw.height());
+    editorMetaStatus_->setText(metaLine);
+    editorMetaStatus_->setToolTip(metaLine);
+    if (edRevealBtn_) edRevealBtn_->setVisible(!rec.filePath.isEmpty());
+    if (edCopyPhotoBtn_) edCopyPhotoBtn_->setVisible(!rec.filePath.isEmpty() || !asset.raw.isNull());
 
     refreshMetadataInspector();
     populateEditorPsdLayers();
@@ -4236,7 +6022,9 @@ void MainWindow::onOpenEditorForRecord(const PhotoRecord& rec) {
 
     editingRecord_ = rec;
     undoStack_.clear();
-    updateUndoButton();
+    redoStack_.clear();
+    cropSpinUndoArmed_ = false;
+    updateUndoRedoButtons();
     compareOriginal_ = false;
     {
         const QSignalBlocker b(editorCompareBtn_);
@@ -4257,10 +6045,9 @@ void MainWindow::onOpenEditorForRecord(const PhotoRecord& rec) {
     editingPsdLayers_.clear();
     cropBarWidget_->setVisible(false);
     if (cropCanvasBar_) cropCanvasBar_->setVisible(false);
-    if (basicAdjustWidget_) {
-        basicAdjustWidget_->setVisible(!qFuzzyIsNull(rec.edits.straightenDeg));
-    }
+    setStraightenPanelVisible(false);
     editorCanvas_->setCropMode(false, rec.edits.cropLeft, rec.edits.cropTop, rec.edits.cropRight, rec.edits.cropBottom);
+    editorCanvas_->setRegionMode(false, 0.25, 0.25, 0.75, 0.75);
     editorCanvas_->setLiveTextLayer(nullptr);
     editorCanvas_->setEyedropperMode(false);
     editorZoomBtn_->setText(QStringLiteral("1:1"));
@@ -4287,10 +6074,10 @@ void MainWindow::onOpenEditorForRecord(const PhotoRecord& rec) {
     updateEditorPaneConstraints();
     if (edBody_ && !editorInitialSplitDone_) {
         editorInitialSplitDone_ = true;
-        const int totalW = std::max(900, width());
-        const int leftW = std::clamp(350, std::max(96, qRound(totalW * 0.08)), std::max(140, qRound(totalW * 0.40)));
+        const int totalW = std::max(960, width());
+        const int leftW = std::clamp(350, std::max(240, qRound(totalW * 0.25)), std::max(280, qRound(totalW * 0.42)));
         const int rightW = 300;
-        const int centerW = std::max(320, totalW - leftW - rightW);
+        const int centerW = std::max(340, totalW - leftW - rightW);
         edBody_->setSizes({leftW, centerW, rightW});
     }
 
@@ -4306,7 +6093,8 @@ void MainWindow::onOpenEditorForRecord(const PhotoRecord& rec) {
     }
 
     // Immediate non-blocking UI preview while decoding full image & metadata off the main thread
-    const QImage quickThumb = thumbImageCache_.value(rec.filePath);
+    const QPixmap quickPm = thumbPixmapCache_.value(rec.filePath);
+    const QImage quickThumb = quickPm.isNull() ? QImage() : quickPm.toImage();
     editingRawImage_ = quickThumb;
     rebuildEditorPreviewCaches();
     editingLoadedMeta_ = ExifMetadata{};
@@ -4317,10 +6105,13 @@ void MainWindow::onOpenEditorForRecord(const PhotoRecord& rec) {
     } else {
         editorCanvas_->setDisplayImage(QImage(), true);
     }
-    editorMetaStatus_->setText(
-        QString("%1  ·  %2")
-            .arg(rec.fileName)
-            .arg(trUi(QStringLiteral("Загрузка..."), QStringLiteral("Loading..."))));
+    const QString loadingLine = QString("%1  ·  %2")
+                                    .arg(rec.fileName)
+                                    .arg(trUi(QStringLiteral("Загрузка..."), QStringLiteral("Loading...")));
+    editorMetaStatus_->setText(loadingLine);
+    editorMetaStatus_->setToolTip(loadingLine);
+    if (edRevealBtn_) edRevealBtn_->setVisible(!rec.filePath.isEmpty());
+    if (edCopyPhotoBtn_) edCopyPhotoBtn_->setVisible(!rec.filePath.isEmpty());
     QTimer::singleShot(0, this, [this]() {
         if (edLeftPane_) adaptLeftPaneLayout(edLeftPane_->width());
     });
@@ -4336,10 +6127,11 @@ void MainWindow::onOpenEditorForRecord(const PhotoRecord& rec) {
             return;
         }
         if (asset.raw.isNull()) {
-            editorMetaStatus_->setText(
-                QString("%1  ·  %2")
-                    .arg(editingRecord_.fileName)
-                    .arg(trUi(QStringLiteral("Ошибка загрузки"), QStringLiteral("Load error"))));
+            const QString errLine = QString("%1  ·  %2")
+                                        .arg(editingRecord_.fileName)
+                                        .arg(trUi(QStringLiteral("Ошибка загрузки"), QStringLiteral("Load error")));
+            editorMetaStatus_->setText(errLine);
+            editorMetaStatus_->setToolTip(errLine);
             return;
         }
         applyLoadedEditorAsset(editingRecord_, asset, true);
@@ -4382,11 +6174,23 @@ void MainWindow::openRelativePhotoInEditor(int delta) {
     onOpenEditorForRecord(currentPhotos_[next]);
 }
 
+void MainWindow::setStraightenPanelVisible(bool visible) {
+    if (basicAdjustWidget_) {
+        basicAdjustWidget_->setVisible(visible);
+    }
+    if (editorCanvas_) {
+        editorCanvas_->setShowGrid(visible);
+    }
+    updateLeftTabsHeight();
+}
+
 void MainWindow::setCropEditingEnabled(bool enabled, bool resetViewAfterConfirm) {
     if (enabled) {
+        setStraightenPanelVisible(false);
         eyedropperActive_ = false;
         eyedropperBtn_->setChecked(false);
         editingRecord_.edits.cropEnabled = true;
+        cropSpinUndoArmed_ = false;
     }
     editorCanvas_->setCropMode(enabled, editingRecord_.edits.cropLeft, editingRecord_.edits.cropTop,
                                editingRecord_.edits.cropRight, editingRecord_.edits.cropBottom);
@@ -4395,24 +6199,129 @@ void MainWindow::setCropEditingEnabled(bool enabled, bool resetViewAfterConfirm)
         cropCanvasBar_->setVisible(enabled);
     }
     if (enabled) {
-        updateCropReadout();
+        updateCropReadout(true);
+    } else {
+        updateActiveEffectControls();
     }
     updateLeftTabsHeight();
     refreshEditorPreview(!enabled && resetViewAfterConfirm);
 }
 
-void MainWindow::updateCropReadout() {
+void MainWindow::updateCropReadout(bool forceSpinSync) {
     if (!cropCanvasInfoLabel_) return;
-    const double cw = std::clamp(editingRecord_.edits.cropRight - editingRecord_.edits.cropLeft, 0.01, 1.0);
-    const double ch = std::clamp(editingRecord_.edits.cropBottom - editingRecord_.edits.cropTop, 0.01, 1.0);
+    const double cw = std::clamp(editingRecord_.edits.cropRight - editingRecord_.edits.cropLeft, 0.002, 1.0);
+    const double ch = std::clamp(editingRecord_.edits.cropBottom - editingRecord_.edits.cropTop, 0.002, 1.0);
     const int wPct = qRound(cw * 100.0);
     const int hPct = qRound(ch * 100.0);
     if (!editingRawImage_.isNull()) {
-        const int pxW = std::max(1, qRound(editingRawImage_.width() * cw));
-        const int pxH = std::max(1, qRound(editingRawImage_.height() * ch));
-        cropCanvasInfoLabel_->setText(QString("%1 × %2 px (%3% × %4%)").arg(pxW).arg(pxH).arg(wPct).arg(hPct));
+        const int maxW = std::max(1, editingRawImage_.width());
+        const int maxH = std::max(1, editingRawImage_.height());
+        const int pxW = std::clamp(qRound(maxW * cw), 1, maxW);
+        const int pxH = std::clamp(qRound(maxH * ch), 1, maxH);
+        if (cropWidthEdit_ && cropHeightEdit_) {
+            cropWidthEdit_->setEnabled(true);
+            cropHeightEdit_->setEnabled(true);
+            if (forceSpinSync || !cropWidthEdit_->hasFocus()) {
+                const QSignalBlocker bw(cropWidthEdit_);
+                cropWidthEdit_->setText(QString::number(pxW));
+            }
+            if (forceSpinSync || !cropHeightEdit_->hasFocus()) {
+                const QSignalBlocker bh(cropHeightEdit_);
+                cropHeightEdit_->setText(QString::number(pxH));
+            }
+        }
+        cropCanvasInfoLabel_->setText(QString("(%1% × %2%)").arg(wPct).arg(hPct));
     } else {
+        if (cropWidthEdit_ && cropHeightEdit_) {
+            cropWidthEdit_->setEnabled(false);
+            cropHeightEdit_->setEnabled(false);
+        }
         cropCanvasInfoLabel_->setText(QString("%1% × %2%").arg(wPct).arg(hPct));
+    }
+}
+
+void MainWindow::applyManualCropDimensions(bool commitFinal) {
+    if (editingRawImage_.isNull() || !cropWidthEdit_ || !cropHeightEdit_) return;
+    const int maxW = std::max(1, editingRawImage_.width());
+    const int maxH = std::max(1, editingRawImage_.height());
+    const int curPxW = std::clamp(qRound(maxW * std::clamp(editingRecord_.edits.cropRight - editingRecord_.edits.cropLeft, 0.002, 1.0)), 1, maxW);
+    const int curPxH = std::clamp(qRound(maxH * std::clamp(editingRecord_.edits.cropBottom - editingRecord_.edits.cropTop, 0.002, 1.0)), 1, maxH);
+
+    bool okW = false;
+    bool okH = false;
+    const QString wStr = cropWidthEdit_->text().trimmed();
+    const QString hStr = cropHeightEdit_->text().trimmed();
+    const int parsedW = wStr.toInt(&okW);
+    const int parsedH = hStr.toInt(&okH);
+
+    if (!commitFinal) {
+        // While user is mid-edit (e.g., cleared a box to type new digits), wait until valid >= 1
+        if ((cropWidthEdit_->hasFocus() && (!okW || parsedW <= 0)) ||
+            (cropHeightEdit_->hasFocus() && (!okH || parsedH <= 0))) {
+            return;
+        }
+    }
+
+    const int targetW = std::clamp((okW && parsedW > 0) ? parsedW : curPxW, 1, maxW);
+    const int targetH = std::clamp((okH && parsedH > 0) ? parsedH : curPxH, 1, maxH);
+
+    if (targetW == curPxW && targetH == curPxH) {
+        if (commitFinal) {
+            cropSpinUndoArmed_ = false;
+            updateCropReadout(true);
+        }
+        return;
+    }
+
+    const double minNormW = std::min(0.002, static_cast<double>(targetW) / maxW);
+    const double minNormH = std::min(0.002, static_cast<double>(targetH) / maxH);
+    const double nw = std::clamp(static_cast<double>(targetW) / maxW, minNormW, 1.0);
+    const double nh = std::clamp(static_cast<double>(targetH) / maxH, minNormH, 1.0);
+
+    const double cx = (editingRecord_.edits.cropLeft + editingRecord_.edits.cropRight) * 0.5;
+    const double cy = (editingRecord_.edits.cropTop + editingRecord_.edits.cropBottom) * 0.5;
+    double l = cx - nw * 0.5;
+    double t = cy - nh * 0.5;
+    l = std::clamp(l, 0.0, 1.0 - nw);
+    t = std::clamp(t, 0.0, 1.0 - nh);
+    const double r = std::min(1.0, l + nw);
+    const double b = std::min(1.0, t + nh);
+
+    if (qFuzzyCompare(l, editingRecord_.edits.cropLeft) &&
+        qFuzzyCompare(t, editingRecord_.edits.cropTop) &&
+        qFuzzyCompare(r, editingRecord_.edits.cropRight) &&
+        qFuzzyCompare(b, editingRecord_.edits.cropBottom)) {
+        if (commitFinal) {
+            cropSpinUndoArmed_ = false;
+            updateCropReadout(true);
+        }
+        return;
+    }
+
+    if (!cropSpinUndoArmed_) {
+        pushUndoState();
+        cropSpinUndoArmed_ = true;
+    }
+    if (commitFinal) {
+        cropSpinUndoArmed_ = false;
+    }
+
+    editingRecord_.edits.cropLeft = l;
+    editingRecord_.edits.cropTop = t;
+    editingRecord_.edits.cropRight = r;
+    editingRecord_.edits.cropBottom = b;
+    editingRecord_.edits.cropEnabled = true;
+    editingRecord_.edits.cropZoom = std::clamp(qRound((1.0 / std::max(0.05, nw) - 1.0) * 100.0), 0, 300);
+
+    editorCanvas_->setCropMode(true, l, t, r, b);
+    syncEditorSliders();
+    updateCropReadout(commitFinal);
+    populateEffectStackList();
+    if (commitFinal) {
+        if (dbSaveTimer_) dbSaveTimer_->stop();
+        db_->setEdits(editingRecord_.filePath, editingRecord_.edits);
+    } else if (dbSaveTimer_) {
+        dbSaveTimer_->start();
     }
 }
 
@@ -4499,11 +6408,12 @@ void MainWindow::copyCurrentMetadata() {
 void MainWindow::updateEditorPaneConstraints() {
     if (!edLeftPane_ || !edRightPane_) return;
     const int winW = std::max(800, width());
-    const int minLeft = std::max(96, qRound(winW * 0.08));
-    const int maxLeft = std::max(minLeft + 60, qRound(winW * 0.40));
+    const int minLeft = (winW >= 1060) ? 330 : std::max(240, qRound(winW * 0.25));
+    const int maxLeft = std::max(minLeft + 40, qRound(winW * 0.42));
+    const int minRight = (winW >= 1060) ? 290 : std::max(240, qRound(winW * 0.24));
     edLeftPane_->setMinimumWidth(minLeft);
     edLeftPane_->setMaximumWidth(maxLeft);
-    edRightPane_->setMinimumWidth(220);
+    edRightPane_->setMinimumWidth(minRight);
     edRightPane_->setMaximumWidth(460);
 }
 
@@ -4672,6 +6582,10 @@ void MainWindow::exportSelectedEditorPsdLayer() {
 
 void MainWindow::addOrSelectEffectLayer(EffectPreset preset, int defaultIntensity) {
     if (preset == EffectPreset::None) return;
+    setStraightenPanelVisible(false);
+    if (editorCanvas_ && editorCanvas_->isCropMode()) {
+        setCropEditingEnabled(false, false);
+    }
     pushUndoState();
     EffectLayer layer = EffectLayer::create(preset, defaultIntensity, 50);
     editingRecord_.edits.effectLayers.append(layer);
@@ -4698,6 +6612,10 @@ void MainWindow::addNewTextLayer() {
         &ok);
     if (!ok || txt.trimmed().isEmpty()) return;
 
+    setStraightenPanelVisible(false);
+    if (editorCanvas_ && editorCanvas_->isCropMode()) {
+        setCropEditingEnabled(false, false);
+    }
     pushUndoState();
     const double startY = std::clamp(0.32 + (existingCount % 4) * 0.16, 0.16, 0.84);
     EffectLayer layer = EffectLayer::createText(txt.trimmed(), 0.5, startY, 42, QStringLiteral("#FFFFFF"));
@@ -4718,6 +6636,7 @@ int MainWindow::selectedEffectLayerIndex() const {
 
 void MainWindow::selectEffectLayerById(const QString& layerId) {
     selectedLayerId_ = layerId;
+    setStraightenPanelVisible(false);
     const int idx = selectedEffectLayerIndex();
     if (idx >= 0) {
         const EffectLayer& l = editingRecord_.edits.effectLayers[idx];
@@ -4783,8 +6702,9 @@ void MainWindow::populateEffectStackList() {
     }
 
     if (editingRecord_.edits.hasCrop()) {
-        auto* cItem = new QListWidgetItem(trUi(QStringLiteral("✂ Кадрирование"),
-                                               QStringLiteral("✂ Crop")));
+        auto* cItem = new QListWidgetItem(
+            makeUiIcon(UiIconKind::Crop, QColor(0xA8, 0x55, 0xF7), 15),
+            trUi(QStringLiteral("Кадрирование"), QStringLiteral("Crop")));
         cItem->setFlags(cItem->flags() | Qt::ItemIsUserCheckable);
         cItem->setCheckState(editingRecord_.edits.cropEnabled ? Qt::Checked : Qt::Unchecked);
         cItem->setData(Qt::UserRole, QStringLiteral("__crop__"));
@@ -4830,6 +6750,8 @@ void MainWindow::updateActiveEffectControls() {
     const int idx = selectedEffectLayerIndex();
     if (idx < 0) {
         activeEffectBox_->setVisible(false);
+        if (pixelateRegionWidget_) pixelateRegionWidget_->setVisible(false);
+        editorCanvas_->setRegionMode(false, 0.25, 0.25, 0.75, 0.75);
         editorCanvas_->setLiveTextLayer(nullptr);
         updateLeftTabsHeight();
         return;
@@ -4842,7 +6764,23 @@ void MainWindow::updateActiveEffectControls() {
     effectIntensityRow_->setValueSilently(l.intensity);
 
     const bool isText = (l.preset == EffectPreset::TextOverlay);
+    const bool isPixelate = (l.preset == EffectPreset::Pixelate);
     textControlsWidget_->setVisible(isText);
+    if (pixelateRegionWidget_) {
+        pixelateRegionWidget_->setVisible(isPixelate);
+    }
+    if (isPixelate) {
+        {
+            const QSignalBlocker b(pixelateRegionToggleBtn_);
+            if (pixelateRegionToggleBtn_) pixelateRegionToggleBtn_->setChecked(l.regionEnabled);
+        }
+        if (pixelateRegionResetBtn_) pixelateRegionResetBtn_->setEnabled(l.regionEnabled);
+        editorCanvas_->setRegionMode(l.regionEnabled && !compareOriginal_ && !editorCanvas_->isCropMode(),
+                                     l.regionL, l.regionT, l.regionR, l.regionB);
+    } else {
+        editorCanvas_->setRegionMode(false, 0.25, 0.25, 0.75, 0.75);
+    }
+
     if (isText) {
         {
             const QSignalBlocker b(textLayerEdit_);
@@ -4876,13 +6814,19 @@ void MainWindow::pushUndoState() {
     if (undoStack_.size() > 40) {
         undoStack_.removeFirst();
     }
-    updateUndoButton();
+    redoStack_.clear();
+    updateUndoRedoButtons();
 }
 
 void MainWindow::undoLastEdit() {
     if (undoStack_.isEmpty()) return;
+    redoStack_.append(editingRecord_.edits);
+    if (redoStack_.size() > 40) {
+        redoStack_.removeFirst();
+    }
     editingRecord_.edits = undoStack_.takeLast();
-    updateUndoButton();
+    cropSpinUndoArmed_ = false;
+    updateUndoRedoButtons();
     if (selectedEffectLayerIndex() < 0) {
         selectedLayerId_ = editingRecord_.edits.effectLayers.isEmpty()
                                ? QString()
@@ -4891,7 +6835,7 @@ void MainWindow::undoLastEdit() {
     if (editorCanvas_->isCropMode()) {
         editorCanvas_->setCropMode(true, editingRecord_.edits.cropLeft, editingRecord_.edits.cropTop,
                                    editingRecord_.edits.cropRight, editingRecord_.edits.cropBottom);
-        updateCropReadout();
+        updateCropReadout(true);
     }
     syncEditorSliders();
     populateEffectStackList();
@@ -4899,9 +6843,37 @@ void MainWindow::undoLastEdit() {
     saveEditorEdits();
 }
 
-void MainWindow::updateUndoButton() {
+void MainWindow::redoLastEdit() {
+    if (redoStack_.isEmpty()) return;
+    undoStack_.append(editingRecord_.edits);
+    if (undoStack_.size() > 40) {
+        undoStack_.removeFirst();
+    }
+    editingRecord_.edits = redoStack_.takeLast();
+    cropSpinUndoArmed_ = false;
+    updateUndoRedoButtons();
+    if (selectedEffectLayerIndex() < 0) {
+        selectedLayerId_ = editingRecord_.edits.effectLayers.isEmpty()
+                               ? QString()
+                               : editingRecord_.edits.effectLayers.last().id;
+    }
+    if (editorCanvas_->isCropMode()) {
+        editorCanvas_->setCropMode(true, editingRecord_.edits.cropLeft, editingRecord_.edits.cropTop,
+                                   editingRecord_.edits.cropRight, editingRecord_.edits.cropBottom);
+        updateCropReadout(true);
+    }
+    syncEditorSliders();
+    populateEffectStackList();
+    updateActiveEffectControls();
+    saveEditorEdits();
+}
+
+void MainWindow::updateUndoRedoButtons() {
     if (undoBtn_) {
         undoBtn_->setEnabled(!undoStack_.isEmpty());
+    }
+    if (redoBtn_) {
+        redoBtn_->setEnabled(!redoStack_.isEmpty());
     }
 }
 
@@ -5027,25 +6999,12 @@ void MainWindow::populateEditorFilmstrip() {
     const QSignalBlocker blocker(editorFilmstrip_);
     editorFilmstrip_->clear();
 
-    QPixmap blank(44, 32);
-    blank.fill(QColor(0xD4, 0xD4, 0xD8));
-    const QIcon blankIcon(blank);
-
     int activeRow = -1;
     for (int i = 0; i < currentPhotos_.size(); ++i) {
         const PhotoRecord& rec = currentPhotos_[i];
         auto* item = new QListWidgetItem();
         item->setToolTip(rec.fileName);
         item->setData(Qt::UserRole, rec.filePath);
-        if (thumbImageCache_.contains(rec.filePath)) {
-            const QPixmap pm = QPixmap::fromImage(thumbImageCache_.value(rec.filePath).scaled(44, 32, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-            item->setData(Qt::UserRole + 5, pm);
-            item->setIcon(QIcon(pm));
-        } else {
-            item->setData(Qt::UserRole + 5, blank);
-            item->setIcon(blankIcon);
-            enqueueThumbnail(rec.filePath, false);
-        }
         editorFilmstrip_->addItem(item);
         if (rec.filePath == editingRecord_.filePath) {
             activeRow = i;
@@ -5055,6 +7014,7 @@ void MainWindow::populateEditorFilmstrip() {
         editorFilmstrip_->setCurrentRow(activeRow);
         editorFilmstrip_->scrollToItem(editorFilmstrip_->item(activeRow));
     }
+    prioritizeEditorFilmstripThumbnails();
 }
 
 void MainWindow::rebuildEditorPreviewCaches() {
@@ -5141,7 +7101,10 @@ void MainWindow::exportEditedPhoto() {
     QString defaultExt = QStringLiteral("jpg");
     if (editingIsAnimated_ || srcExt == QLatin1String("gif")) {
         defaultExt = QStringLiteral("gif");
-    } else if (srcExt == QLatin1String("png") || editingRawImage_.hasAlphaChannel()) {
+    } else if (srcExt == QLatin1String("ico")) {
+        defaultExt = QStringLiteral("ico");
+    } else if (srcExt == QLatin1String("svg") || srcExt == QLatin1String("svgz") ||
+               srcExt == QLatin1String("png") || editingRawImage_.hasAlphaChannel()) {
         defaultExt = QStringLiteral("png");
     } else if (srcExt == QLatin1String("webp")) {
         defaultExt = QStringLiteral("webp");
@@ -5153,14 +7116,16 @@ void MainWindow::exportEditedPhoto() {
     const QString fJpg = QStringLiteral("JPEG (*.jpg *.jpeg)");
     const QString fPng = QStringLiteral("PNG (*.png)");
     const QString fWebp = QStringLiteral("WebP (*.webp)");
+    const QString fIco = QStringLiteral("ICO (*.ico)");
     const QString fBmp = QStringLiteral("BMP (*.bmp)");
     const QString fTiff = QStringLiteral("TIFF (*.tif *.tiff)");
-    const QString allFilters = QStringList({fGif, fJpg, fPng, fWebp, fBmp, fTiff}).join(QStringLiteral(";;"));
+    const QString allFilters = QStringList({fGif, fJpg, fPng, fWebp, fIco, fBmp, fTiff}).join(QStringLiteral(";;"));
 
     QString selectedFilter = fJpg;
     if (defaultExt == QLatin1String("gif")) selectedFilter = fGif;
     else if (defaultExt == QLatin1String("png")) selectedFilter = fPng;
     else if (defaultExt == QLatin1String("webp")) selectedFilter = fWebp;
+    else if (defaultExt == QLatin1String("ico")) selectedFilter = fIco;
 
     const QString defaultPath = srcFi.absolutePath() + "/" + srcFi.completeBaseName() + "_edited." + defaultExt;
     QString outPath = QFileDialog::getSaveFileName(
@@ -5175,10 +7140,11 @@ void MainWindow::exportEditedPhoto() {
     QString ext = QFileInfo(outPath).suffix().toLower();
     if (ext.isEmpty()) {
         if (selectedFilter.contains(QStringLiteral("GIF"), Qt::CaseInsensitive)) ext = QStringLiteral("gif");
-        else if (selectedFilter.contains(QStringLiteral("PNG"))) ext = QStringLiteral("png");
-        else if (selectedFilter.contains(QStringLiteral("WebP"))) ext = QStringLiteral("webp");
-        else if (selectedFilter.contains(QStringLiteral("BMP"))) ext = QStringLiteral("bmp");
-        else if (selectedFilter.contains(QStringLiteral("TIFF"))) ext = QStringLiteral("tif");
+        else if (selectedFilter.contains(QStringLiteral("PNG"), Qt::CaseInsensitive)) ext = QStringLiteral("png");
+        else if (selectedFilter.contains(QStringLiteral("WebP"), Qt::CaseInsensitive)) ext = QStringLiteral("webp");
+        else if (selectedFilter.contains(QStringLiteral("ICO"), Qt::CaseInsensitive)) ext = QStringLiteral("ico");
+        else if (selectedFilter.contains(QStringLiteral("BMP"), Qt::CaseInsensitive)) ext = QStringLiteral("bmp");
+        else if (selectedFilter.contains(QStringLiteral("TIFF"), Qt::CaseInsensitive)) ext = QStringLiteral("tif");
         else ext = QStringLiteral("jpg");
         outPath += "." + ext;
     }
@@ -5189,6 +7155,47 @@ void MainWindow::exportEditedPhoto() {
                              trUi(QStringLiteral("Ошибка"), QStringLiteral("Error")),
                              trUi(QStringLiteral("Не удалось подготовить изображение для экспорта."),
                                   QStringLiteral("Failed to prepare image for export.")));
+        return;
+    }
+
+    if (ext == QLatin1String("ico")) {
+        IcoExportDialog dlg(finalImg, this);
+        if (dlg.exec() != QDialog::Accepted) return;
+        const bool srcIsSvg = (srcExt == QLatin1String("svg") || srcExt == QLatin1String("svgz"));
+        const QList<int> chosenSizes = dlg.selectedSizes();
+        const QString svgPath = srcIsSvg ? editingRecord_.filePath : QString();
+        const PhotoEdits* svgEdits = srcIsSvg ? &editingRecord_.edits : nullptr;
+
+        QString err;
+        bool ok = false;
+        if (dlg.separateFilesPerSize() && chosenSizes.size() > 1) {
+            const QFileInfo outFi(outPath);
+            const QString base = outFi.absolutePath() + "/" + outFi.completeBaseName();
+            ok = true;
+            for (int sz : chosenSizes) {
+                const QString szPath = base + QString("_%1x%1.ico").arg(sz);
+                if (!ImageLoader::saveIcoImage(szPath, finalImg, {sz}, svgPath, svgEdits, &err)) {
+                    ok = false;
+                    break;
+                }
+            }
+        } else {
+            ok = ImageLoader::saveIcoImage(outPath, finalImg, chosenSizes, svgPath, svgEdits, &err);
+        }
+
+        if (ok) {
+            if (exportBtn_) {
+                exportBtn_->setText(trUi(QStringLiteral("Сохранено ✓"), QStringLiteral("Saved ✓")));
+                QTimer::singleShot(2000, exportBtn_, [this]() {
+                    if (exportBtn_) exportBtn_->setText(trUi(QStringLiteral("Экспорт"), QStringLiteral("Export")));
+                });
+            }
+        } else {
+            QMessageBox::warning(this,
+                                 trUi(QStringLiteral("Ошибка экспорта"), QStringLiteral("Export Error")),
+                                 trUi(QStringLiteral("Не удалось сохранить файл:\n"),
+                                      QStringLiteral("Failed to save file:\n")) + err);
+        }
         return;
     }
 
@@ -5282,6 +7289,875 @@ void MainWindow::exportEditedPhoto() {
                              trUi(QStringLiteral("Не удалось сохранить файл:\n"),
                                   QStringLiteral("Failed to save file:\n")) + err);
     }
+}
+
+// ==================== CLIPBOARD & PICASA PEOPLE ====================
+void MainWindow::copySelectedPhotoToClipboard() {
+    if (!photoGrid_) return;
+    const auto sel = photoGrid_->selectedItems();
+    QStringList paths;
+    QSet<QString> seen;
+    if (!sel.isEmpty()) {
+        for (QListWidgetItem* item : sel) {
+            const int row = photoGrid_->row(item);
+            if (row >= 0 && row < currentPhotos_.size()) {
+                const QString fp = currentPhotos_[row].filePath;
+                if (!fp.isEmpty() && !seen.contains(fp)) {
+                    seen.insert(fp);
+                    paths.append(fp);
+                }
+            }
+        }
+    } else if (photoGrid_->currentRow() >= 0 && photoGrid_->currentRow() < currentPhotos_.size()) {
+        paths.append(currentPhotos_[photoGrid_->currentRow()].filePath);
+    }
+    if (paths.isEmpty()) return;
+
+    if (paths.size() == 1) {
+        const QImage img = ImageLoader::loadImage(paths.first(), 0).image;
+        copyPhotosToClipboard(paths, img);
+    } else {
+        copyPhotosToClipboard(paths);
+    }
+
+    if (trayCopyBtn_) {
+        trayCopyBtn_->setText(paths.size() > 1
+                                  ? trUi(QString("Скопировано (%1) ✓").arg(paths.size()),
+                                         QString("Copied (%1) ✓").arg(paths.size()))
+                                  : trUi(QStringLiteral("Скопировано ✓"), QStringLiteral("Copied ✓")));
+        QTimer::singleShot(1500, trayCopyBtn_, [this]() {
+            if (trayCopyBtn_) trayCopyBtn_->setText(trUi(QStringLiteral("Копировать"), QStringLiteral("Copy")));
+        });
+    }
+}
+
+void MainWindow::copyCurrentEditorPhoto() {
+    if (editingRecord_.filePath.isEmpty() && editingRawImage_.isNull()) return;
+    QImage imgToCopy;
+    if (!editingRawImage_.isNull()) {
+        imgToCopy = compareOriginal_
+                        ? editingRawImage_
+                        : ImageLoader::applyEdits(editingRawImage_, editingRecord_.edits);
+    }
+    copyPhotoToClipboard(editingRecord_.filePath, imgToCopy);
+    if (edCopyPhotoBtn_) {
+        edCopyPhotoBtn_->setText(trUi(QStringLiteral("Скопировано ✓"), QStringLiteral("Copied ✓")));
+        QTimer::singleShot(1600, edCopyPhotoBtn_, [this]() {
+            if (edCopyPhotoBtn_) {
+                edCopyPhotoBtn_->setText(trUi(QStringLiteral("Копировать"), QStringLiteral("Copy")));
+            }
+        });
+    }
+}
+
+void MainWindow::deleteSelectedPhotosFromDisk() {
+    if (!photoGrid_) return;
+    const auto sel = photoGrid_->selectedItems();
+    QList<PhotoRecord> targets;
+    QSet<qint64> seenIds;
+    if (!sel.isEmpty()) {
+        for (QListWidgetItem* item : sel) {
+            const int row = photoGrid_->row(item);
+            if (row >= 0 && row < currentPhotos_.size() && !seenIds.contains(currentPhotos_[row].id)) {
+                seenIds.insert(currentPhotos_[row].id);
+                targets.append(currentPhotos_[row]);
+            }
+        }
+    } else if (photoGrid_->currentRow() >= 0 && photoGrid_->currentRow() < currentPhotos_.size()) {
+        targets.append(currentPhotos_[photoGrid_->currentRow()]);
+    }
+    deletePhotosFromDisk(targets);
+}
+
+void MainWindow::deletePhotosFromDisk(const QList<PhotoRecord>& targets) {
+    if (!db_ || targets.isEmpty()) return;
+
+    const QString prompt = (targets.size() == 1)
+                               ? trUi(QString("Удалить файл с диска безвозвратно?\n\n%1\n\nФайл будет полностью удалён с компьютера и из библиотеки Lumina Photo.")
+                                          .arg(targets.first().filePath),
+                                      QString("Permanently delete this file from disk?\n\n%1\n\nThe file will be removed from your computer and from Lumina Photo.")
+                                          .arg(targets.first().filePath))
+                               : trUi(QString("Удалить выбранные файлы (%1 шт.) с диска безвозвратно?\n\nФайлы будут полностью удалены с компьютера и из библиотеки Lumina Photo.")
+                                          .arg(targets.size()),
+                                      QString("Permanently delete %1 selected files from disk?\n\nFiles will be removed from your computer and from Lumina Photo.")
+                                          .arg(targets.size()));
+
+    const auto ans = QMessageBox::question(
+        this,
+        trUi(QStringLiteral("Удаление с диска"), QStringLiteral("Delete from Disk")),
+        prompt,
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No);
+    if (ans != QMessageBox::Yes) return;
+
+    QList<qint64> deletedIds;
+    QStringList deletedPaths;
+    QStringList failedFiles;
+
+    for (const PhotoRecord& rec : targets) {
+        if (QString::compare(editingRecord_.filePath, rec.filePath, Qt::CaseInsensitive) == 0) {
+            stopEditorMovie();
+            editingRecord_ = PhotoRecord{};
+            editingRawImage_ = QImage();
+            editingScreenImage_ = QImage();
+            editingDragImage_ = QImage();
+        }
+        bool gone = !QFileInfo::exists(rec.filePath);
+        if (!gone) {
+            QFile f(rec.filePath);
+            if (!f.remove()) {
+                f.setPermissions(f.permissions() | QFileDevice::WriteOwner | QFileDevice::WriteUser);
+                f.remove();
+            }
+            gone = !QFileInfo::exists(rec.filePath);
+        }
+        if (gone) {
+            deletedIds.append(rec.id);
+            deletedPaths.append(rec.filePath);
+        } else {
+            failedFiles.append(rec.fileName.isEmpty() ? rec.filePath : rec.fileName);
+        }
+    }
+
+    if (!deletedIds.isEmpty()) {
+        db_->removePhotosByIds(deletedIds);
+        purgePathCaches(deletedPaths);
+        if (photoGrid_) photoGrid_->clearSelection();
+        reloadSidebar();
+        updatePersonBanner();
+        reloadPhotoGrid();
+    }
+
+    if (!failedFiles.isEmpty()) {
+        QMessageBox::warning(
+            this,
+            trUi(QStringLiteral("Не удалось удалить"), QStringLiteral("Delete Failed")),
+            trUi(QStringLiteral("Некоторые файлы не удалось удалить с диска:\n"),
+                 QStringLiteral("Some files could not be deleted from disk:\n")) + failedFiles.join(QStringLiteral("\n")));
+    }
+}
+
+void MainWindow::updatePersonBanner() {
+    if (!personBanner_) return;
+    if (currentPersonFilter_ <= 0) {
+        personBanner_->setVisible(false);
+        return;
+    }
+
+    PersonRecord target;
+    bool found = false;
+    const QList<PersonRecord> allPeople = db_->listPeople(true);
+    int visibleCount = 0;
+    for (const PersonRecord& pr : allPeople) {
+        if (!pr.hidden) ++visibleCount;
+        if (pr.id == currentPersonFilter_) {
+            target = pr;
+            found = true;
+        }
+    }
+    if (!found) {
+        personBanner_->setVisible(false);
+        return;
+    }
+
+    personBanner_->setVisible(true);
+    const QPixmap facePm = makeSidebarFaceIcon(target.coverThumbPng).pixmap(QSize(34, 34));
+    personBannerFace_->setPixmap(facePm);
+
+    const QString dispName = target.name.isEmpty()
+                                 ? trUi(QString("Неизвестный #%1").arg(target.id), QString("Unknown #%1").arg(target.id))
+                                 : target.name;
+    personBannerTitle_->setText(
+        trUi(QString("Человек: %1  ·  %2 фото").arg(dispName).arg(target.photoCount),
+             QString("Person: %1  ·  %2 photos").arg(dispName).arg(target.photoCount)));
+    {
+        const QSignalBlocker sb(personNameEdit_);
+        personNameEdit_->setText(target.name);
+    }
+    if (personMergeBtn_) {
+        personMergeBtn_->setVisible(visibleCount > 1);
+    }
+    updateTrayBarState();
+}
+
+void MainWindow::updateTrayBarState() {
+    if (!trayBar_ || !photoGrid_) return;
+    const auto sel = photoGrid_->selectedItems();
+    const int cnt = sel.size();
+    const bool inPerson = (currentPersonFilter_ > 0);
+    const bool inAlbum = (currentAlbumFilter_ > 0);
+
+    if (cnt == 1) {
+        const int r = photoGrid_->row(sel.first());
+        const bool isStarred = (r >= 0 && r < currentPhotos_.size()) ? currentPhotos_[r].starred : false;
+        if (trayStarBtn_) trayStarBtn_->setVisible(!isStarred);
+        if (trayUnstarBtn_) trayUnstarBtn_->setVisible(isStarred);
+    } else {
+        if (trayStarBtn_) trayStarBtn_->setVisible(cnt >= 2);
+        if (trayUnstarBtn_) trayUnstarBtn_->setVisible(cnt >= 2);
+    }
+
+    if (openSelectedBtn_) {
+        openSelectedBtn_->setVisible(cnt == 1);
+    }
+    if (trayRemoveFromAlbumBtn_) {
+        trayRemoveFromAlbumBtn_->setVisible(inAlbum && cnt > 0);
+    }
+    if (trayPersonRow_) {
+        trayPersonRow_->setVisible(inPerson && cnt > 0);
+    }
+    if (trayAlbumRow_) {
+        trayAlbumRow_->setVisible(cnt > 0);
+    }
+    trayBar_->setFixedHeight(cnt > 0 ? ((inPerson ? 44 : 0) + 46 + 44) : 0);
+    trayBar_->setVisible(cnt > 0);
+    if (trayInfoLabel_) {
+        trayInfoLabel_->setText(trUi(QString("Выбрано: %1").arg(cnt), QString("Selected: %1").arg(cnt)));
+    }
+}
+
+void MainWindow::removePhotosFromCurrentPerson(const QList<qint64>& photoIds) {
+    if (!db_ || currentPersonFilter_ <= 0 || photoIds.isEmpty()) return;
+    db_->removePhotosFromPerson(currentPersonFilter_, photoIds);
+
+    // If person was deleted because 0 faces remain, reset person filter cleanly
+    bool stillExists = false;
+    for (const PersonRecord& pr : db_->listPeople(true)) {
+        if (pr.id == currentPersonFilter_) {
+            stillExists = true;
+            break;
+        }
+    }
+    if (!stillExists) {
+        currentPersonFilter_ = 0;
+    }
+    photoGrid_->clearSelection();
+    reloadSidebar();
+    updatePersonBanner();
+    reloadPhotoGrid();
+}
+
+void MainWindow::movePhotosToNewPerson(const QList<qint64>& photoIds) {
+    if (!db_ || photoIds.isEmpty()) return;
+    bool ok = false;
+    const QString newName = QInputDialog::getText(
+        this,
+        trUi(QStringLiteral("Выделить в отдельного человека"), QStringLiteral("Split to New Person")),
+        trUi(QStringLiteral("Имя нового человека (оставьте пустым для авто-номера):"),
+             QStringLiteral("New person name (leave empty for auto number):")),
+        QLineEdit::Normal,
+        QString(),
+        &ok).trimmed();
+    if (!ok) return;
+
+    const qint64 destId = db_->movePhotosToPerson(currentPersonFilter_, photoIds, 0, newName);
+    if (destId <= 0) return;
+
+    bool stillExists = false;
+    for (const PersonRecord& pr : db_->listPeople(true)) {
+        if (pr.id == currentPersonFilter_) {
+            stillExists = true;
+            break;
+        }
+    }
+    if (!stillExists) {
+        currentPersonFilter_ = 0;
+    }
+    photoGrid_->clearSelection();
+    reloadSidebar();
+    updatePersonBanner();
+    reloadPhotoGrid();
+}
+
+void MainWindow::showMovePhotosToPersonMenu(const QList<qint64>& photoIds, const QPoint&) {
+    if (!db_ || photoIds.isEmpty()) return;
+    QList<PersonRecord> people = db_->listPeople(false);
+    std::sort(people.begin(), people.end(), [](const PersonRecord& a, const PersonRecord& b) {
+        const bool aNamed = !a.name.trimmed().isEmpty();
+        const bool bNamed = !b.name.trimmed().isEmpty();
+        if (aNamed != bNamed) return aNamed;
+        if (aNamed) {
+            const int cmp = QString::localeAwareCompare(a.name, b.name);
+            if (cmp != 0) return cmp < 0;
+        }
+        return a.id < b.id;
+    });
+
+    QList<QPair<PersonRecord, double>> entries;
+    for (const PersonRecord& pr : people) {
+        if (pr.id == currentPersonFilter_) continue;
+        entries.append({pr, -1.0});
+    }
+
+    PersonPickerDialog dlg(
+        trUi(QStringLiteral("Переместить фото к человеку"), QStringLiteral("Move Photos to Person")),
+        entries, true, this);
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    qint64 targetId = 0;
+    QString newName;
+    if (dlg.isCreateNewRequested()) {
+        bool ok = false;
+        newName = QInputDialog::getText(
+            this,
+            trUi(QStringLiteral("Новый человек"), QStringLiteral("New Person")),
+            trUi(QStringLiteral("Имя человека (оставьте пустым для авто-номера):"),
+                 QStringLiteral("Person name (leave empty for auto number):")),
+            QLineEdit::Normal,
+            QString(),
+            &ok).trimmed();
+        if (!ok) return;
+    } else {
+        targetId = dlg.selectedPersonId();
+        if (targetId <= 0) return;
+    }
+
+    const qint64 destId = db_->movePhotosToPerson(currentPersonFilter_, photoIds, targetId, newName);
+    if (destId <= 0) return;
+
+    bool stillExists = false;
+    for (const PersonRecord& pr : db_->listPeople(true)) {
+        if (pr.id == currentPersonFilter_) {
+            stillExists = true;
+            break;
+        }
+    }
+    if (!stillExists) {
+        currentPersonFilter_ = 0;
+    }
+    photoGrid_->clearSelection();
+    reloadSidebar();
+    updatePersonBanner();
+    reloadPhotoGrid();
+}
+
+void MainWindow::scheduleFaceScanAsync(int delayMs) {
+    if (faceScanInFlight_ || !db_) return;
+    QTimer::singleShot(std::max(0, delayMs), this, [this]() {
+        runNextFaceScanBatch();
+    });
+}
+
+void MainWindow::runNextFaceScanBatch() {
+    if (faceScanInFlight_ || !db_) return;
+    if (mainStack_ && mainStack_->currentIndex() == 1) {
+        scheduleFaceScanAsync(2500);
+        return;
+    }
+    const QList<QPair<qint64, QString>> batch = db_->listUnscannedPhotos(3);
+    if (batch.isEmpty()) return;
+
+    faceScanInFlight_ = true;
+    auto* watcher = new QFutureWatcher<QList<QPair<qint64, QList<DetectedFace>>>>(this);
+    connect(watcher, &QFutureWatcher<QList<QPair<qint64, QList<DetectedFace>>>>::finished, this, [this, watcher]() {
+        const auto results = watcher->result();
+        watcher->deleteLater();
+        faceScanInFlight_ = false;
+
+        bool foundFaces = false;
+        for (const auto& item : results) {
+            if (!item.second.isEmpty()) {
+                db_->saveDetectedFacesForPhoto(item.first, item.second);
+                foundFaces = true;
+            } else {
+                db_->markPhotoFacesScanned(item.first);
+            }
+        }
+        int autoMerged = 0;
+        if (foundFaces || db_->countUnscannedPhotos() == 0) {
+            autoMerged = db_->autoClusterPeople(0.76);
+        }
+        if ((foundFaces || autoMerged > 0) && mainStack_ && mainStack_->currentIndex() == 0) {
+            reloadSidebar();
+            updatePersonBanner();
+        }
+        if (db_->countUnscannedPhotos() > 0) {
+            scheduleFaceScanAsync(500);
+        }
+    });
+
+    watcher->setFuture(QtConcurrent::run([batch]() {
+        QList<QPair<qint64, QList<DetectedFace>>> out;
+        out.reserve(batch.size());
+        for (const auto& entry : batch) {
+            QList<DetectedFace> faces;
+            if (QFileInfo::exists(entry.second)) {
+                const LoadedImageResult loaded = ImageLoader::loadImage(entry.second, 1024);
+                if (loaded.success && !loaded.image.isNull()) {
+                    faces = FaceRecognizer::detectFaces(loaded.image);
+                }
+            }
+            out.append({entry.first, std::move(faces)});
+        }
+        return out;
+    }));
+}
+
+namespace {
+
+class PeopleManagerDialog : public QDialog {
+public:
+    explicit PeopleManagerDialog(LibraryDatabase* db,
+                                 std::function<void(qint64)> onFilterPerson,
+                                 std::function<void()> onTriggerScan,
+                                 QWidget* parent = nullptr)
+        : QDialog(parent),
+          db_(db),
+          onFilterPerson_(std::move(onFilterPerson)),
+          onTriggerScan_(std::move(onTriggerScan)) {
+        setWindowIcon(QIcon(QStringLiteral(":/icons/lumina.png")));
+        setModal(true);
+        resize(820, 620);
+        setWindowTitle(trUi(QStringLiteral("Люди и распознавание лиц — Lumina Photo"),
+                            QStringLiteral("People & Face Recognition — Lumina Photo")));
+
+        auto* root = new QVBoxLayout(this);
+        root->setContentsMargins(18, 16, 18, 16);
+        root->setSpacing(10);
+
+        auto* topRow = new QHBoxLayout();
+        topRow->setSpacing(8);
+        searchEdit_ = new QLineEdit(this);
+        searchEdit_->setFixedHeight(34);
+        searchEdit_->setPlaceholderText(trUi(QStringLiteral("Поиск человека по имени..."),
+                                             QStringLiteral("Search person by name...")));
+        showHiddenChk_ = new QCheckBox(trUi(QStringLiteral("Показывать скрытых"), QStringLiteral("Show hidden")), this);
+        const bool darkDlg = AppSettings::instance().effectiveDarkTheme();
+        autoGroupBtn_ = new QPushButton(
+            makeUiIcon(UiIconKind::Merge, darkDlg ? QColor(0xE9, 0xD5, 0xFF) : QColor(0x6B, 0x21, 0xA8), 14),
+            trUi(QStringLiteral("Сгруппировать похожих"), QStringLiteral("Group Similar")),
+            this);
+        autoGroupBtn_->setObjectName(QStringLiteral("brandSoftBtn"));
+        autoGroupBtn_->setFixedHeight(34);
+        scanNewBtn_ = new QPushButton(trUi(QStringLiteral("Найти новые лица"), QStringLiteral("Scan New Photos")), this);
+        scanNewBtn_->setObjectName(QStringLiteral("primaryBtn"));
+        scanNewBtn_->setFixedHeight(34);
+        rescanAllBtn_ = new QPushButton(trUi(QStringLiteral("Пересканировать всё"), QStringLiteral("Rescan All")), this);
+        rescanAllBtn_->setFixedHeight(34);
+
+        topRow->addWidget(searchEdit_, 1);
+        topRow->addWidget(showHiddenChk_);
+        topRow->addWidget(autoGroupBtn_);
+        topRow->addWidget(scanNewBtn_);
+        topRow->addWidget(rescanAllBtn_);
+        root->addLayout(topRow);
+
+        statusLbl_ = new QLabel(this);
+        root->addWidget(statusLbl_);
+
+        scroll_ = new QScrollArea(this);
+        scroll_->setWidgetResizable(true);
+        scroll_->setFrameShape(QFrame::NoFrame);
+        listHost_ = new QWidget(scroll_);
+        listLay_ = new QVBoxLayout(listHost_);
+        listLay_->setContentsMargins(2, 2, 6, 2);
+        listLay_->setSpacing(10);
+        listLay_->addStretch(1);
+        scroll_->setWidget(listHost_);
+        root->addWidget(scroll_, 1);
+
+        auto* botRow = new QHBoxLayout();
+        botRow->addStretch();
+        auto* closeBtn = new QPushButton(trUi(QStringLiteral("Закрыть"), QStringLiteral("Close")), this);
+        closeBtn->setFixedHeight(34);
+        botRow->addWidget(closeBtn);
+        root->addLayout(botRow);
+
+        btnFilter_ = installSmoothButtons(this, AppSettings::instance().effectiveDarkTheme());
+        applyStyle();
+
+        connect(searchEdit_, &QLineEdit::textChanged, this, [this]() { rebuildCards(); });
+        connect(showHiddenChk_, &QCheckBox::toggled, this, [this]() { rebuildCards(); });
+        connect(autoGroupBtn_, &QPushButton::clicked, this, [this]() {
+            const int merged = db_->autoClusterPeople(0.74);
+            rebuildCards();
+            statusLbl_->setText(
+                statusLbl_->text() +
+                (merged > 0
+                     ? trUi(QString("  ·  Объединено похожих групп: %1").arg(merged),
+                            QString("  ·  Merged similar groups: %1").arg(merged))
+                     : trUi(QStringLiteral("  ·  Автоматически похожих больше не найдено"),
+                            QStringLiteral("  ·  No more automatic matches found"))));
+        });
+        connect(scanNewBtn_, &QPushButton::clicked, this, [this]() {
+            if (onTriggerScan_) onTriggerScan_();
+            accept();
+        });
+        connect(rescanAllBtn_, &QPushButton::clicked, this, [this]() {
+            const auto ans = QMessageBox::question(
+                this,
+                trUi(QStringLiteral("Пересканировать все фотографии?"), QStringLiteral("Rescan all photos?")),
+                trUi(QStringLiteral("Все текущие группы лиц и подписи будут сброшены и собраны заново. Продолжить?"),
+                     QStringLiteral("All existing face clusters and names will be reset and rebuilt. Continue?")),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (ans != QMessageBox::Yes) return;
+            db_->resetAllFacesAndScanFlags();
+            if (onTriggerScan_) onTriggerScan_();
+            accept();
+        });
+        connect(closeBtn, &QPushButton::clicked, this, &QDialog::accept);
+
+        rebuildCards();
+    }
+
+private:
+    void applyStyle() {
+        const bool dark = AppSettings::instance().effectiveDarkTheme();
+        if (btnFilter_) btnFilter_->setDarkTheme(dark);
+        if (dark) {
+            setStyleSheet(QStringLiteral(
+                "QDialog { background-color: #181920; color: #F1F5F9; }"
+                "QWidget#personCard { background-color: #1E212B; border: 1px solid #2E3342; border-radius: 12px; }"
+                "QWidget#mergeSuggestCard { background-color: #24193B; border: 1.5px solid #A855F7; border-radius: 12px; }"
+                "QLabel { color: #E2E8F0; background: transparent; }"
+                "QLineEdit { background-color: #14161D; border: 1px solid #383D4E; border-radius: 8px; padding: 0 10px; color: #F8FAFC; font-size: 13px; }"
+                "QLineEdit:focus { border: 1.5px solid #A855F7; }"
+                "QCheckBox { color: #CBD5E1; font-size: 12px; }"
+            ) + modernScrollBarQss(true));
+        } else {
+            setStyleSheet(QStringLiteral(
+                "QDialog { background-color: #F8FAFC; color: #0F172A; }"
+                "QWidget#personCard { background-color: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 12px; }"
+                "QWidget#mergeSuggestCard { background-color: #FAF5FF; border: 1.5px solid #A855F7; border-radius: 12px; }"
+                "QLabel { color: #1E293B; background: transparent; }"
+                "QLineEdit { background-color: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 8px; padding: 0 10px; color: #0F172A; font-size: 13px; }"
+                "QLineEdit:focus { border: 1.5px solid #A855F7; }"
+                "QCheckBox { color: #334155; font-size: 12px; }"
+            ) + modernScrollBarQss(false));
+        }
+    }
+
+    static QPixmap buildFaceAvatar(const QByteArray& pngBytes, int px = 56) {
+        QImage faceImg;
+        if (!pngBytes.isEmpty()) faceImg.loadFromData(pngBytes, "PNG");
+        QPixmap avPm(px * 2, px * 2);
+        avPm.setDevicePixelRatio(2.0);
+        avPm.fill(Qt::transparent);
+        QPainter p(&avPm);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        const QRectF box(2.0, 2.0, px - 4.0, px - 4.0);
+        QPainterPath clip;
+        clip.addRoundedRect(box, 12.0, 12.0);
+        p.setClipPath(clip);
+        if (!faceImg.isNull()) {
+            p.drawImage(box, faceImg);
+        } else {
+            p.fillRect(box, QColor(0x2E, 0x1B, 0x4E));
+            drawAlbumPresetIcon(p, box.adjusted(10.0, 10.0, -10.0, -10.0), QStringLiteral("person"),
+                                QColor(0x7E, 0x22, 0xCE), QColor(0xC0, 0x84, 0xFC), false);
+        }
+        return avPm;
+    }
+
+    void rebuildCards() {
+        while (listLay_->count() > 1) {
+            QLayoutItem* li = listLay_->takeAt(0);
+            if (li->widget()) li->widget()->deleteLater();
+            delete li;
+        }
+
+        const QList<PersonRecord> people = db_->listPeople(showHiddenChk_->isChecked());
+        const QString q = searchEdit_->text().trimmed();
+        const int unscanned = db_->countUnscannedPhotos();
+        statusLbl_->setText(
+            trUi(QString("Найдено людей: %1  ·  В очереди на анализ: %2 фото").arg(people.size()).arg(unscanned),
+                 QString("People found: %1  ·  Pending scan: %2 photos").arg(people.size()).arg(unscanned)));
+
+        // Suggested Similar Face Pairs Banner (Confirm merge OR Reject "Different people")
+        const QList<PersonMergeSuggestion> suggestions = db_->listMergeSuggestions(0.62, 24);
+        if (!suggestions.isEmpty() && q.isEmpty()) {
+            const PersonMergeSuggestion& s = suggestions.first();
+            auto* sugCard = new QWidget(listHost_);
+            sugCard->setObjectName(QStringLiteral("mergeSuggestCard"));
+            auto* sugLay = new QVBoxLayout(sugCard);
+            sugLay->setContentsMargins(14, 12, 14, 12);
+            sugLay->setSpacing(10);
+
+            auto* sugHead = new QHBoxLayout();
+            auto* sugTitle = new QLabel(
+                trUi(QString("Похожие лица — объединить в один пак? (предложение 1 из %1)").arg(suggestions.size()),
+                     QString("Similar faces found — merge into one pack? (suggestion 1 of %1)").arg(suggestions.size())),
+                sugCard);
+            sugTitle->setStyleSheet(QStringLiteral("font-weight: 700; font-size: 13px; color: #C084FC;"));
+            const int pct = qRound(std::clamp(s.similarity, 0.0, 1.0) * 100.0);
+            auto* simLbl = new QLabel(
+                trUi(QString("Сходство: %1%").arg(pct), QString("Match: %1%").arg(pct)),
+                sugCard);
+            simLbl->setStyleSheet(QStringLiteral("font-weight: 700; font-size: 12px; color: #E9D5FF;"));
+            sugHead->addWidget(sugTitle, 1);
+            sugHead->addWidget(simLbl);
+            sugLay->addLayout(sugHead);
+
+            auto* pairRow = new QHBoxLayout();
+            pairRow->setSpacing(10);
+
+            auto makePersonSide = [&](const PersonRecord& pr) {
+                auto* w = new QWidget(sugCard);
+                auto* hl = new QHBoxLayout(w);
+                hl->setContentsMargins(0, 0, 0, 0);
+                hl->setSpacing(8);
+                auto* av = new QLabel(w);
+                av->setFixedSize(52, 52);
+                av->setPixmap(buildFaceAvatar(pr.coverThumbPng, 52));
+                const QString dName = pr.name.isEmpty()
+                                          ? trUi(QString("Неизвестный #%1").arg(pr.id), QString("Unknown #%1").arg(pr.id))
+                                          : pr.name;
+                auto* info = new QLabel(
+                    trUi(QString("%1\n%2 фото").arg(dName).arg(pr.photoCount),
+                         QString("%1\n%2 photos").arg(dName).arg(pr.photoCount)),
+                    w);
+                info->setStyleSheet(QStringLiteral("font-size: 12px; font-weight: 600;"));
+                hl->addWidget(av);
+                hl->addWidget(info);
+                return w;
+            };
+
+            auto* plusSign = new QLabel(QStringLiteral("⇄"), sugCard);
+            plusSign->setStyleSheet(QStringLiteral("font-size: 18px; font-weight: 800; color: #A855F7;"));
+
+            auto* approveBtn = new QPushButton(
+                trUi(QStringLiteral("✓ Объединить"), QStringLiteral("✓ Merge")), sugCard);
+            approveBtn->setObjectName(QStringLiteral("primaryBtn"));
+            approveBtn->setFixedHeight(32);
+
+            auto* rejectBtn = new QPushButton(
+                trUi(QStringLiteral("✕ Разные люди"), QStringLiteral("✕ Different People")), sugCard);
+            rejectBtn->setObjectName(QStringLiteral("brandSoftBtn"));
+            rejectBtn->setFixedHeight(32);
+
+            pairRow->addWidget(makePersonSide(s.primary));
+            pairRow->addWidget(plusSign);
+            pairRow->addWidget(makePersonSide(s.secondary));
+            pairRow->addStretch(1);
+            pairRow->addWidget(approveBtn);
+            pairRow->addWidget(rejectBtn);
+            sugLay->addLayout(pairRow);
+
+            const qint64 idA = s.primary.id;
+            const qint64 idB = s.secondary.id;
+            connect(approveBtn, &QPushButton::clicked, this, [this, idA, idB]() {
+                db_->mergePeople(idA, idB);
+                rebuildCards();
+            });
+            connect(rejectBtn, &QPushButton::clicked, this, [this, idA, idB]() {
+                db_->rejectPersonMergePair(idA, idB);
+                rebuildCards();
+            });
+
+            listLay_->insertWidget(listLay_->count() - 1, sugCard);
+        }
+
+        const bool darkTheme = AppSettings::instance().effectiveDarkTheme();
+        const QColor mergeIconCol = darkTheme ? QColor(0xE9, 0xD5, 0xFF) : QColor(0x6B, 0x21, 0xA8);
+
+        int shown = 0;
+        for (const PersonRecord& pr : people) {
+            const QString dispName = pr.name.isEmpty()
+                                         ? trUi(QString("Неизвестный #%1").arg(pr.id), QString("Unknown #%1").arg(pr.id))
+                                         : pr.name;
+            if (!q.isEmpty() && !dispName.contains(q, Qt::CaseInsensitive)) continue;
+            ++shown;
+
+            auto* card = new QWidget(listHost_);
+            card->setObjectName(QStringLiteral("personCard"));
+            auto* cardLay = new QVBoxLayout(card);
+            cardLay->setContentsMargins(14, 12, 14, 12);
+            cardLay->setSpacing(10);
+
+            auto* headRow = new QHBoxLayout();
+            headRow->setSpacing(12);
+
+            auto* avatarLbl = new QLabel(card);
+            avatarLbl->setFixedSize(64, 64);
+            avatarLbl->setPixmap(buildFaceAvatar(pr.coverThumbPng, 64));
+
+            auto* infoCol = new QVBoxLayout();
+            infoCol->setSpacing(6);
+            auto* subLbl = new QLabel(
+                trUi(QString("%1  ·  %2 фото (%3 лиц)%4")
+                         .arg(dispName)
+                         .arg(pr.photoCount)
+                         .arg(pr.faceCount)
+                         .arg(pr.hidden ? QStringLiteral("  [Скрыт]") : QString()),
+                     QString("%1  ·  %2 photos (%3 faces)%4")
+                         .arg(dispName)
+                         .arg(pr.photoCount)
+                         .arg(pr.faceCount)
+                         .arg(pr.hidden ? QStringLiteral("  [Hidden]") : QString())),
+                card);
+            subLbl->setStyleSheet(QStringLiteral("font-weight: 700; font-size: 13px;"));
+
+            auto* editRow = new QHBoxLayout();
+            editRow->setSpacing(6);
+            auto* nameEdit = new QLineEdit(pr.name, card);
+            nameEdit->setFixedHeight(32);
+            nameEdit->setPlaceholderText(trUi(QStringLiteral("Имя (одинаковые имена объединятся)"),
+                                              QStringLiteral("Name (same names merge)")));
+            auto* saveBtn = new QPushButton(trUi(QStringLiteral("Сохранить"), QStringLiteral("Save")), card);
+            saveBtn->setObjectName(QStringLiteral("primaryBtn"));
+            saveBtn->setFixedHeight(32);
+            auto* mergeBtn = new QPushButton(
+                makeUiIcon(UiIconKind::Merge, mergeIconCol, 14),
+                trUi(QStringLiteral("Объединить с..."), QStringLiteral("Merge with...")),
+                card);
+            mergeBtn->setObjectName(QStringLiteral("brandSoftBtn"));
+            mergeBtn->setFixedHeight(32);
+            mergeBtn->setVisible(people.size() > 1);
+            auto* openBtn = new QPushButton(trUi(QStringLiteral("Показать фото"), QStringLiteral("Show Photos")), card);
+            openBtn->setFixedHeight(32);
+            auto* hideBtn = new QPushButton(
+                pr.hidden ? trUi(QStringLiteral("Вернуть"), QStringLiteral("Unhide"))
+                          : trUi(QStringLiteral("Скрыть"), QStringLiteral("Hide")),
+                card);
+            hideBtn->setFixedHeight(32);
+
+            editRow->addWidget(nameEdit, 1);
+            editRow->addWidget(saveBtn);
+            editRow->addWidget(mergeBtn);
+            editRow->addWidget(openBtn);
+            editRow->addWidget(hideBtn);
+
+            infoCol->addWidget(subLbl);
+            infoCol->addLayout(editRow);
+            headRow->addWidget(avatarLbl);
+            headRow->addLayout(infoCol, 1);
+            cardLay->addLayout(headRow);
+
+            // Show detected face crops so user can inspect and delete false positives
+            const QList<FaceRecord> faces = db_->listFacesForPerson(pr.id);
+            if (!faces.isEmpty()) {
+                auto* cropsRow = new QHBoxLayout();
+                cropsRow->setSpacing(6);
+                const int maxShow = std::min<int>(faces.size(), 13);
+                for (int i = 0; i < maxShow; ++i) {
+                    const FaceRecord& fr = faces[i];
+                    QImage fImg;
+                    fImg.loadFromData(fr.thumbPng, "PNG");
+                    auto* faceBtn = new QPushButton(card);
+                    faceBtn->setFixedSize(46, 46);
+                    faceBtn->setIconSize(QSize(40, 40));
+                    if (!fImg.isNull()) {
+                        faceBtn->setIcon(QIcon(QPixmap::fromImage(fImg)));
+                    }
+                    const QString tipName = fr.fileName.isEmpty() ? QFileInfo(fr.filePath).fileName() : fr.fileName;
+                    faceBtn->setToolTip(tipName + QStringLiteral("\n") +
+                                        trUi(QStringLiteral("Нажмите, чтобы удалить ошибочное лицо"),
+                                             QStringLiteral("Click to remove false face")));
+                    const qint64 fid = fr.id;
+                    connect(faceBtn, &QPushButton::clicked, this, [this, fid]() {
+                        const auto ans = QMessageBox::question(
+                            this,
+                            trUi(QStringLiteral("Удалить лицо?"), QStringLiteral("Delete face?")),
+                            trUi(QStringLiteral("Удалить этот найденный фрагмент лица из базы (файл фото не пострадает)?"),
+                                 QStringLiteral("Remove this detected face crop from database (photo file is untouched)?")),
+                            QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+                        if (ans == QMessageBox::Yes) {
+                            db_->deleteFace(fid);
+                            rebuildCards();
+                        }
+                    });
+                    cropsRow->addWidget(faceBtn);
+                }
+                if (faces.size() > maxShow) {
+                    auto* moreLbl = new QLabel(QString("+%1").arg(faces.size() - maxShow), card);
+                    cropsRow->addWidget(moreLbl);
+                }
+                cropsRow->addStretch();
+                cardLay->addLayout(cropsRow);
+            }
+
+            const qint64 pid = pr.id;
+            const bool curHidden = pr.hidden;
+            auto doSave = [this, pid, nameEdit]() {
+                db_->renamePerson(pid, nameEdit->text().trimmed());
+                rebuildCards();
+            };
+            connect(saveBtn, &QPushButton::clicked, this, doSave);
+            connect(nameEdit, &QLineEdit::returnPressed, this, doSave);
+            connect(mergeBtn, &QPushButton::clicked, this, [this, pid]() {
+                const QList<QPair<PersonRecord, double>> cands = db_->listMergeCandidatesFor(pid);
+                if (cands.isEmpty()) return;
+                PersonPickerDialog dlg(
+                    trUi(QStringLiteral("Объединить с человеком"), QStringLiteral("Merge with Person")),
+                    cands, false, this);
+                if (dlg.exec() != QDialog::Accepted) return;
+                const qint64 targetId = dlg.selectedPersonId();
+                if (targetId > 0 && db_->mergePeople(targetId, pid)) {
+                    rebuildCards();
+                }
+            });
+            connect(openBtn, &QPushButton::clicked, this, [this, pid]() {
+                if (onFilterPerson_) onFilterPerson_(pid);
+                accept();
+            });
+            connect(hideBtn, &QPushButton::clicked, this, [this, pid, curHidden]() {
+                db_->setPersonHidden(pid, !curHidden);
+                rebuildCards();
+            });
+
+            listLay_->insertWidget(listLay_->count() - 1, card);
+        }
+
+        if (shown == 0) {
+            auto* emptyLbl = new QLabel(
+                trUi(QStringLiteral("Люди пока не найдены. Нажмите «Найти новые лица», чтобы просканировать библиотеку."),
+                     QStringLiteral("No people found yet. Click \"Scan New Photos\" to detect faces in your library.")),
+                listHost_);
+            emptyLbl->setWordWrap(true);
+            emptyLbl->setAlignment(Qt::AlignCenter);
+            listLay_->insertWidget(0, emptyLbl);
+        }
+
+        if (btnFilter_) {
+            for (QPushButton* b : listHost_->findChildren<QPushButton*>()) {
+                b->removeEventFilter(btnFilter_);
+                b->installEventFilter(btnFilter_);
+            }
+        }
+    }
+
+    LibraryDatabase* db_ = nullptr;
+    std::function<void(qint64)> onFilterPerson_;
+    std::function<void()> onTriggerScan_;
+    SmoothButtonFilter* btnFilter_ = nullptr;
+    QLineEdit* searchEdit_ = nullptr;
+    QCheckBox* showHiddenChk_ = nullptr;
+    QPushButton* autoGroupBtn_ = nullptr;
+    QPushButton* scanNewBtn_ = nullptr;
+    QPushButton* rescanAllBtn_ = nullptr;
+    QLabel* statusLbl_ = nullptr;
+    QScrollArea* scroll_ = nullptr;
+    QWidget* listHost_ = nullptr;
+    QVBoxLayout* listLay_ = nullptr;
+};
+
+} // namespace
+
+void MainWindow::openPeopleManagerDialog() {
+    if (!db_) return;
+    PeopleManagerDialog dlg(
+        db_,
+        [this](qint64 personId) {
+            currentFolderFilter_.clear();
+            currentAlbumFilter_ = 0;
+            currentPersonFilter_ = personId;
+            onlyStarredFilter_ = false;
+            {
+                const QSignalBlocker b(starredFilterBtn_);
+                starredFilterBtn_->setChecked(false);
+                starredFilterBtn_->setIcon(makeUnifiedStarIcon(false, 16));
+            }
+            mainStack_->setCurrentIndex(0);
+        },
+        [this]() {
+            scheduleFaceScanAsync(50);
+        },
+        this);
+    dlg.exec();
+    reloadSidebar();
+    updatePersonBanner();
+    reloadPhotoGrid();
 }
 
 } // namespace lumina
