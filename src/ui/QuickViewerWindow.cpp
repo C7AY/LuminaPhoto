@@ -1676,6 +1676,59 @@ void QuickViewerWindow::showCanvasContextMenu(const QPoint& pos) {
     }
 }
 
+void QuickViewerWindow::copyCurrentPhoto() {
+    if (currentRecord_.filePath.isEmpty() && rawImage_.isNull()) return;
+    QImage outImg;
+    if (!activeLayerImage_.isNull()) {
+        outImg = activeLayerImage_;
+    } else if (!rawImage_.isNull()) {
+        outImg = currentRecord_.edits.isDefault()
+                     ? rawImage_
+                     : ImageLoader::applyEdits(rawImage_, currentRecord_.edits);
+    }
+    copyPhotoToClipboard(currentRecord_.filePath, outImg);
+    if (copyPhotoBtn_) {
+        copyPhotoBtn_->setText(trUi(QStringLiteral("Скопировано ✓"), QStringLiteral("Copied ✓")));
+        QTimer::singleShot(1400, copyPhotoBtn_, [this]() {
+            if (copyPhotoBtn_) {
+                copyPhotoBtn_->setText(trUi(QStringLiteral("Копировать"), QStringLiteral("Copy")));
+            }
+        });
+    }
+}
+
+void QuickViewerWindow::showCanvasContextMenu(const QPoint& pos) {
+    QMenu menu(this);
+    QAction* revealAct = menu.addAction(
+        makeViewerIcon(ViewerIconKind::Folder, QColor(0xC0, 0x84, 0xFC), 16),
+        trUi(QStringLiteral("Открыть папку с файлом"), QStringLiteral("Open Containing Folder")));
+    QAction* copyPhotoAct = menu.addAction(
+        makeViewerIcon(ViewerIconKind::Copy, QColor(0xC0, 0x84, 0xFC), 16),
+        trUi(QStringLiteral("Копировать (Ctrl+C)"), QStringLiteral("Copy (Ctrl+C)")));
+    menu.addSeparator();
+    QAction* openEdAct = menu.addAction(
+        makeViewerIcon(ViewerIconKind::Edit, QColor(0xA8, 0x55, 0xF7), 16),
+        trUi(QStringLiteral("Открыть в редакторе Lumina"), QStringLiteral("Open in Lumina Editor")));
+    QAction* starAct = menu.addAction(
+        makeViewerIcon(currentRecord_.starred ? ViewerIconKind::StarOutline : ViewerIconKind::StarFilled,
+                       currentRecord_.starred ? QColor(0x94, 0xA3, 0xB8) : QColor(0xFA, 0xCC, 0x15), 16),
+        currentRecord_.starred
+            ? trUi(QStringLiteral("Убрать из избранного (S)"), QStringLiteral("Remove from Favorites (S)"))
+            : trUi(QStringLiteral("В избранное (S)"), QStringLiteral("Add to Favorites (S)")));
+
+    QAction* chosen = menu.exec(canvas_->mapToGlobal(pos));
+    if (!chosen) return;
+    if (chosen == revealAct) {
+        revealFileInExplorer(currentRecord_.filePath);
+    } else if (chosen == copyPhotoAct) {
+        copyCurrentPhoto();
+    } else if (chosen == openEdAct) {
+        emit openInLibraryRequested(currentRecord_.filePath);
+    } else if (chosen == starAct) {
+        toggleStar();
+    }
+}
+
 void QuickViewerWindow::updateStarButton() {
     if (currentRecord_.starred) {
         starBtn_->setIcon(makeViewerIcon(ViewerIconKind::StarFilled, QColor(0xFA, 0xCC, 0x15), 18));
